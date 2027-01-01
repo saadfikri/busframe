@@ -1,0 +1,35 @@
+from Prim.Native.Nat use ℕ
+from Rattle.busframe.types use Answer, Frame, Header, writes-Echo as Echo, writes-Write as Write
+from RattleGenerated.Prelude use Bool
+from std.List use List
+
+-- The results that have fields, in the order of the fields. A clause may not give `Answer.Bits` a list that it writes out.
+abbrev pub good : (transaction size unit : ℕ) → Header
+good t n u = Header.Good t n u
+
+abbrev pub read : (transaction unit function start count : ℕ) → Frame
+read t u f s n = Frame.Read t u f s n
+
+abbrev pub bits : List Bool → Answer
+bits v = Answer.Bits v
+
+abbrev pub registers : List ℕ → Answer
+registers v = Answer.Registers v
+
+abbrev pub exception : (code : ℕ) → Answer
+exception c = Answer.Exception c
+
+abbrev pub refusal : (code : ℕ) → Echo
+refusal c = Echo.Exception c
+
+abbrev pub set_coil : (transaction unit address : ℕ) (on : Bool) → Write
+set_coil t u a on = Write.Coil t u a on
+
+abbrev pub set_register : (transaction unit address value : ℕ) → Write
+set_register t u a v = Write.Register t u a v
+
+abbrev pub set_coils : (transaction unit start : ℕ) (values : List Bool) → Write
+set_coils t u s v = Write.Coils t u s v
+
+abbrev pub set_registers : (transaction unit start : ℕ) (values : List ℕ) → Write
+set_registers t u s v = Write.Registers t u s v

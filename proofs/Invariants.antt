@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Some, length, ◌++◌, ◌≡◌
+from Rattle.busframe.crate.given use bits-given, registers-given, with_bits-given, with_registers-given
+from Rattle.busframe.specs use AreBits, AreRegisters, bit, words
+from native.List use get_elem?, take
+
+abbrev pub bits {𝓁} : bits-given {𝓁, _}
+bits = record {
+  loop-i = λ now. (now.i ≤ now.count) × AreBits now.bytes.now now.at now.i now.values;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub registers {𝓁} : registers-given {𝓁, _}
+registers = record {
+  loop-i = λ now. (now.i ≤ now.count) × AreRegisters now.bytes.now now.at now.i now.values;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub with_bits {𝓁} : with_bits-given {𝓁, _}
+with_bits = record {
+  loop-i = λ now. (now.i ≤ now.size) × (length now.bytes ≡ length now.args.front + now.i)
+      × (take (length now.args.front) now.bytes ≡ now.args.front)
+      × ((i b k : ℕ) → i < now.i → k < 8 → get_elem? now.bytes (length now.args.front + i) ≡ Some b
+          → b / 2 ^ k % 2 ≡ bit now.values.now (8 * i + k));
+  loop-i-measure = λ now. now.size - now.i;
+}
+
+abbrev pub with_registers {𝓁} : with_registers-given {𝓁, _}
+with_registers = record {
+  loop-value = λ now. now.bytes ++ words now.value-iterator ≡ now.args.front ++ words now.values.now;
+}

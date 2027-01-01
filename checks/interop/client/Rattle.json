@@ -1,0 +1,10 @@
+{
+  "name": "interop",
+  "version": "0.1.0",
+  "crates": {
+    "interop": {"path": ".", "deps": ["std", "busframe", "busframe_client"]}
+  },
+  "packages": {
+    "busframe": {"version": "0.1.0", "path": "../../.."}
+  }
+}

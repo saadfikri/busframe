@@ -1,0 +1,442 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, Some, cond, eqb, false, inl, inr, true, ◌⊎◌
+from Rattle.busframe.specs use
+    Allowed, AreBits, AreRegisters, IsBits, IsException, IsHeader, IsRegisters, NotAnswer, OtherTransaction, Refused, Replies,
+    Unfinished, Whole, Word, bit, words
+from Rattle.busframe.specs.Writes use
+    IsEcho, IsRefusal, IsSetCoil, IsSetCoils, IsSetRegister, IsSetRegisters, MayWrite, NotEcho, NotWrite
+from Rattle.busframe.types use writes-Write as Write
+from Rattle.busframe.crate.needs use
+    writes-read_echo-returns-then-size-ne12-clause-wrong-goal,
+    writes-read_write-returns-then-bytes-data-clause-other-goal, writes-read_write-returns-then-size-lt12-clause-other-goal,
+    writes-read_write-returns-then-size-ne12-clause-other-goal, writes-coil_and_back-returns-goal,
+    writes-register_and_back-returns-goal, writes-coils_and_back-returns-goal, writes-registers_and_back-returns-goal,
+    read_answer-returns-then-bytes-data-clause-wrong-goal,
+    with_bits-loop-i-init-goal, with_bits-loop-i-preserved-goal, with_bits-returns-clause-bits-goal, with_bits-returns-clause-zeros-goal,
+    with_registers-returns-clause-registers-goal, with_registers-returns-clause-size-goal,
+    with_registers-returns-clause-start-goal, bits_and_back-returns-goal, registers_and_back-returns-goal
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_end, at_front, at_take, has_some, same_elements
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-eq_default, length, length-append, take, take-append_of_le, take-length, take_left
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A place in a list with one more value is a place of the list, or the last one.
+pub in-pushed : {A : Type 0} (list : List A) (x : A) (n i : ℕ) → length list ≡ n → i < n + 1
+    → ((i < n) × (get_elem? (list ++ [ x ]) i ≡ get_elem? list i)) ⊎ ((i ≡ n) × (get_elem? (list ++ [ x ]) i ≡ Some x))
+in-pushed list x n i size below =
+    let cases : (i < n) ⊎ (i ≡ n) = omega in
+    elim cases [
+    | inl less ↦ inl (less, at_front list [ x ] i omega)
+    | inr last ↦ inr (last, ap (get_elem? (list ++ [ x ])) (last ∙ sym size) ∙ at_end list x)
+    ]
+
+pub bits-more : (bytes : List ℕ) (at n b : ℕ) (v : List Bool) → AreBits bytes at n v → get_elem? bytes (at + n / 8) ≡ Some b
+    → AreBits bytes at (n + 1) (v ++ [ eqb (b / 2 ^ (n % 8) % 2) 1 ])
+bits-more bytes at n b v known found = (grind (length-append, known.0), λ i c below here.
+    elim (in-pushed v (eqb (b / 2 ^ (n % 8) % 2) 1) n i known.0 below) [
+    | inl old ↦ old.1 ∙ known.1 i c old.0 here
+    | inr new ↦ grind (new.0, new.1, found, here)
+    ])
+
+pub registers-more : (bytes : List ℕ) (at n a b : ℕ) (v : List ℕ) → AreRegisters bytes at n v
+    → get_elem? bytes (at + 2 * n) ≡ Some a → get_elem? bytes (at + 2 * n + 1) ≡ Some b
+    → AreRegisters bytes at (n + 1) (v ++ [ a * 256 + b ])
+registers-more bytes at n a b v known high low = (grind (length-append, known.0), λ i c d below here next.
+    elim (in-pushed v (a * 256 + b) n i known.0 below) [
+    | inl old ↦ old.1 ∙ known.1 i c d old.0 here next
+    | inr new ↦ grind (new.0, new.1, high, low, here, next)
+    ])
+
+-- Bytes have one header.
+pub same-header : (bytes : List ℕ) (t n u t' n' u' : ℕ) → IsHeader bytes t n u → IsHeader bytes t' n' u'
+    → (t ≡ t') × (n ≡ n') × (u ≡ u')
+same-header bytes t n u t' n' u' (long , _ , _ , one , _ , size , unit) (_ , _ , _ , one' , _ , size' , unit') =
+    let (a , at-a) = has_some bytes 0 omega in
+    let (b , at-b) = has_some bytes 1 omega in
+    let (c , at-c) = has_some bytes 4 omega in
+    let (d , at-d) = has_some bytes 5 omega in
+    (one a b at-a at-b ∙ sym (one' a b at-a at-b), size c d at-c at-d ∙ sym (size' c d at-c at-d), grind only (unit, unit'))
+
+-- A whole frame is neither refused nor unfinished.
+pub whole-frame : (bytes : List ℕ) (t n u : ℕ) → IsHeader bytes t n u → n ≤ length bytes
+    → (¬ Refused bytes) × (¬ Unfinished bytes)
+whole-frame bytes t n u here whole =
+    let (p , at-p) = has_some bytes 2 omega in
+    let (q , at-q) = has_some bytes 3 omega in
+    let (a , at-a) = has_some bytes 4 omega in
+    let (b , at-b) = has_some bytes 5 omega in
+    let zero-protocol = here.4 p q at-p at-q in
+    let size = here.5 a b at-a at-b in
+    ( (λ bad. elim (bad.1 p q a b at-p at-q at-a at-b) [
+        | inl other ↦ omega (other, zero-protocol)
+        | inr (inl small) ↦ omega (small, size)
+        | inr (inr large) ↦ omega (large, size)
+        ])
+    , λ more. elim more [ | inl short ↦ omega (short) | inr rest ↦ omega ((rest.1 a b at-a at-b).2, size) ]
+    )
+
+pub whole-is : (bytes : List ℕ) (t n u : ℕ) → IsHeader bytes t n u → n ≤ length bytes → Whole bytes
+whole-is bytes t n u here whole =
+    (omega, here.4, λ a b at-a at-b. let e = here.5 a b at-a at-b in (omega, omega, omega))
+
+pub not-other : (bytes : List ℕ) (t n u : ℕ) → IsHeader bytes t n u → ¬ OtherTransaction bytes t
+not-other bytes t n u here other =
+    let (a , at-a) = has_some bytes 0 omega in
+    let (b , at-b) = has_some bytes 1 omega in
+    other a b at-a at-b (here.3 a b at-a at-b)
+
+-- A whole frame is no answer if it fails one of the comparisons.
+pub no-answer : (bytes : List ℕ) (t u f n t' size u' : ℕ) → IsHeader bytes t' size u' → size ≤ length bytes
+    → ((g c : ℕ) → t' ≡ t → u' ≡ u → Allowed f n → get_elem? bytes 7 ≡ Some g → get_elem? bytes 8 ≡ Some c
+        → ((g ≡ f + 128) × (size ≡ 9)) ⊎ (((f ≤ 2) × (g ≡ f) × (size ≡ 9 + (n + 7) / 8) × (c ≡ (n + 7) / 8))
+            ⊎ ((3 ≤ f) × (g ≡ f) × (size ≡ 9 + 2 * n) × (c ≡ 2 * n)))
+        → ⊥)
+    → NotAnswer bytes t u f n
+no-answer bytes t u f n t' size u' here whole fails =
+    ( whole-is bytes t' size u' here whole
+    , (λ _ is. let same = same-header bytes t' size u' t _ u here is.0.0 in
+        fails f ((n + 7) / 8) same.0 same.2 is.1 is.3 is.4 (inr (inl (is.2, refl, same.1, refl))))
+    , (λ _ is. let same = same-header bytes t' size u' t _ u here is.0.0 in
+        fails f (2 * n) same.0 same.2 is.1 is.3 is.4 (inr (inr (is.2, refl, same.1, refl))))
+    , (λ c is. let same = same-header bytes t' size u' t _ u here is.0.0 in
+        fails (f + 128) c same.0 same.2 is.1 is.2 is.3 (inl (refl, same.1)))
+    )
+
+pub one-bit : (x : Bool) → eqb (cond x 1 0) 1 ≡ x
+one-bit true = refl
+one-bit false = refl
+
+-- Bytes that hold eight values each hold the values in order.
+pub bits-held : (bytes : List ℕ) (at : ℕ) (v : List Bool)
+    → ((i b k : ℕ) → i < (length v + 7) / 8 → k < 8 → get_elem? bytes (at + i) ≡ Some b → b / 2 ^ k % 2 ≡ bit v (8 * i + k))
+    → AreBits bytes at (length v) v
+bits-held bytes at v each = (refl, λ i b below here.
+    let place : 8 * (i / 8) + i % 8 ≡ i = omega in
+    let value = each (i / 8) b (i % 8) omega omega here ∙ ap (bit v) place in
+    get_elem?-eq-get_or v false below ∙ ap Some (sym (ap (λ it. eqb it 1) value ∙ one-bit (get_or v i false))))
+
+pub words-size : (v : List ℕ) → length (words v) ≡ 2 * length v
+words-size [] = refl
+words-size (_ ∷ rest) = grind (words-size rest)
+
+pub words-at : (v : List ℕ) (i a b : ℕ) → get_elem? (words v) (2 * i) ≡ Some a → get_elem? (words v) (2 * i + 1) ≡ Some b
+    → get_elem? v i ≡ Some (a * 256 + b)
+words-at [] _ _ _ high _ = absurd (grind only high)
+words-at (x ∷ rest) zero a b high low = grind (high, low)
+words-at (x ∷ rest) (suc i) a b high low = grind (words-at rest i a b, high, low)
+
+pub registers-held : (front v : List ℕ) → AreRegisters (front ++ words v) (length front) (length v) v
+registers-held front v = (refl, λ i a b below high low.
+    words-at v i a b
+        (sym (at_back front (words v) (length front + 2 * i) (2 * i) omega) ∙ high)
+        (sym (at_back front (words v) (length front + 2 * i + 1) (2 * i + 1) omega) ∙ low))
+
+-- Bytes hold one list of values.
+pub same-bits : (bytes : List ℕ) (at n : ℕ) (v w : List Bool) → at + (n + 7) / 8 ≤ length bytes
+    → AreBits bytes at n v → AreBits bytes at n w → v ≡ w
+same-bits bytes at n v w long one other = same_elements v w λ i.
+    let cases : (i < n) ⊎ (n ≤ i) = omega in
+    elim cases [
+    | inl below ↦ let (b , here) = has_some bytes (at + i / 8) omega in one.1 i b below here ∙ sym (other.1 i b below here)
+    | inr past ↦ get_elem?-eq-none v (omega (one.0)) ∙ sym (get_elem?-eq-none w (omega (other.0)))
+    ]
+
+pub same-registers : (bytes : List ℕ) (at n : ℕ) (v w : List ℕ) → at + 2 * n ≤ length bytes
+    → AreRegisters bytes at n v → AreRegisters bytes at n w → v ≡ w
+same-registers bytes at n v w long one other = same_elements v w λ i.
+    let cases : (i < n) ⊎ (n ≤ i) = omega in
+    elim cases [
+    | inl below ↦
+        let (a , high) = has_some bytes (at + 2 * i) omega in
+        let (b , low) = has_some bytes (at + 2 * i + 1) omega in
+        one.1 i a b below high low ∙ sym (other.1 i a b below high low)
+    | inr past ↦ get_elem?-eq-none v (omega (one.0)) ∙ sym (get_elem?-eq-none w (omega (other.0)))
+    ]
+
+-- What comes after the frame changes nothing: other bytes with the same frame at the start have the same answer.
+pub same-frame : (bytes others : List ℕ) (n i : ℕ) → take n bytes ≡ take n others → i < n
+    → get_elem? others i ≡ get_elem? bytes i
+same-frame bytes others n i same below =
+    sym (at_take others n i below) ∙ sym (ap (λ it. get_elem? it i) same) ∙ at_take bytes n i below
+
+pub replies-again : (bytes others : List ℕ) (t u n : ℕ) → take n bytes ≡ take n others → n ≤ length others
+    → Replies bytes t u n → Replies others t u n
+replies-again bytes others t u n same long (here , _) =
+    let at : (i : ℕ) → i < n → get_elem? others i ≡ get_elem? bytes i = λ i. same-frame bytes others n i same in
+    ( ( omega, here.1, here.2
+      , (λ a b at-a at-b. here.3 a b (sym (at 0 omega) ∙ at-a) (sym (at 1 omega) ∙ at-b))
+      , (λ a b at-a at-b. here.4 a b (sym (at 2 omega) ∙ at-a) (sym (at 3 omega) ∙ at-b))
+      , (λ a b at-a at-b. here.5 a b (sym (at 4 omega) ∙ at-a) (sym (at 5 omega) ∙ at-b))
+      , at 6 omega ∙ here.6
+      )
+    , long
+    )
+
+pub same-registers-again : (bytes others : List ℕ) (t u f n : ℕ) (v : List ℕ)
+    → take (9 + 2 * n) bytes ≡ take (9 + 2 * n) others → 9 + 2 * n ≤ length others
+    → IsRegisters bytes t u f n v → IsRegisters others t u f n v
+same-registers-again bytes others t u f n v same long is =
+    let at : (i : ℕ) → i < 9 + 2 * n → get_elem? others i ≡ get_elem? bytes i = λ i. same-frame bytes others _ i same in
+    ( replies-again bytes others t u _ same long is.0, is.1, is.2, at 7 omega ∙ is.3, at 8 omega ∙ is.4
+    , ( is.5.0
+      , λ i a b below high low. is.5.1 i a b below (sym (at (9 + 2 * i) omega) ∙ high) (sym (at (9 + 2 * i + 1) omega) ∙ low) )
+    )
+
+pub same-bits-again : (bytes others : List ℕ) (t u f n : ℕ) (v : List Bool)
+    → take (9 + (n + 7) / 8) bytes ≡ take (9 + (n + 7) / 8) others → 9 + (n + 7) / 8 ≤ length others
+    → IsBits bytes t u f n v → IsBits others t u f n v
+same-bits-again bytes others t u f n v same long is =
+    let at : (i : ℕ) → i < 9 + (n + 7) / 8 → get_elem? others i ≡ get_elem? bytes i = λ i. same-frame bytes others _ i same in
+    ( replies-again bytes others t u _ same long is.0, is.1, is.2, at 7 omega ∙ is.3, at 8 omega ∙ is.4
+    , ( is.5.0
+      , λ i b below found. is.5.1 i b below (sym (at (9 + i / 8) omega) ∙ found) )
+    )
+
+pub same-exception-again : (bytes others : List ℕ) (t u f n c : ℕ) → take 9 bytes ≡ take 9 others → 9 ≤ length others
+    → IsException bytes t u f n c → IsException others t u f n c
+same-exception-again bytes others t u f n c same long is =
+    ( replies-again bytes others t u _ same long is.0, is.1
+    , same-frame bytes others 9 7 same omega ∙ is.2, same-frame bytes others 9 8 same omega ∙ is.3 )
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc, bits-more, registers-more)
+
+pub read_answer-returns-then-bytes-data-clause-wrong {𝓁} : read_answer-returns-then-bytes-data-clause-wrong-goal {𝓁}
+read_answer-returns-then-bytes-data-clause-wrong known _ =
+    let is = known.header.ensures.good _ _ _ known.in-Good.is in
+    (no-answer _ _ _ _ _ _ _ _ is omega (λ g c same-t same-u allowed at-g at-c way. grind), subst (Word _ 0) omega is.3)
+
+pub with_bits-loop-i-init {𝓁} : with_bits-loop-i-init-goal {𝓁}
+with_bits-loop-i-init known = (omega, omega, take-length known.args.front, λ i b k below. absurd (omega (below)))
+
+pub with_bits-loop-i-preserved {𝓁} : with_bits-loop-i-preserved-goal {𝓁}
+with_bits-loop-i-preserved known =
+    let old = known.loop-i.invariant in
+    let n = length known.args.front + known.loop-i.i in
+    ( grind
+    , grind (length-append)
+    , grind (take-append_of_le, old.2)
+    , λ i b k below small at.
+        elim (in-pushed known.loop-i.bytes known.byte.result n (length known.args.front + i) old.1 (omega (known.i.is))) [
+        | inl before ↦ old.3 i b k (omega (before.0)) small (sym before.1 ∙ grind (at))
+        | inr last ↦ grind (known.byte.ensures.value k small, last.0, last.1, at)
+        ]
+    )
+
+pub with_bits-returns-clause-bits {𝓁} : with_bits-returns-clause-bits-goal {𝓁}
+with_bits-returns-clause-bits known =
+    bits-held known.loop-i.bytes (length known.args.front) known.args.values.now
+        λ i b k below small at. known.loop-i.invariant.3 i b k omega small at
+
+pub with_bits-returns-clause-zeros {𝓁} : with_bits-returns-clause-zeros-goal {𝓁}
+with_bits-returns-clause-zeros known i b past at =
+    known.loop-i.invariant.3 (i / 8) b (i % 8)
+        (omega (at_bound known.loop-i.bytes (length known.args.front + i / 8) at)) omega at
+        ∙ ap (λ it. cond it 1 0) (get_or-eq_default known.args.values.now false omega)
+
+pub with_registers-returns-clause-start {𝓁} : with_registers-returns-clause-start-goal {𝓁}
+with_registers-returns-clause-start known =
+    let whole : known.loop-value.bytes ≡ known.args.front ++ words known.args.values.now =
+        grind (append-nil, known.loop-value.invariant) in
+    ap (take (length known.args.front)) whole ∙ take_left known.args.front (words known.args.values.now)
+
+pub with_registers-returns-clause-size {𝓁} : with_registers-returns-clause-size-goal {𝓁}
+with_registers-returns-clause-size known =
+    let whole : known.loop-value.bytes ≡ known.args.front ++ words known.args.values.now =
+        grind (append-nil, known.loop-value.invariant) in
+    grind (whole, length-append, words-size)
+
+pub with_registers-returns-clause-registers {𝓁} : with_registers-returns-clause-registers-goal {𝓁}
+with_registers-returns-clause-registers known =
+    let v = known.args.values.now in
+    let whole : known.loop-value.bytes ≡ known.args.front ++ words v = grind (append-nil, known.loop-value.invariant) in
+    subst (λ it. AreRegisters it (length known.args.front) (length v) v) (sym whole) (registers-held known.args.front v)
+
+pub bits_and_back-returns {𝓁} : bits_and_back-returns-goal {𝓁}
+bits_and_back-returns known =
+    let is = known.encode_bits-bytes.ensures.answer in
+    let same : (w : List Bool) → AreBits known.encode_bits-bytes.result 9 (length known.args.values.now) w → known.args.values.now ≡ w =
+        λ w. same-bits known.encode_bits-bytes.result 9 _ known.args.values.now w is.0.1 is.5 in
+    grind (known.read_answer.ensures, is, same, whole-frame _ _ _ _ is.0.0 is.0.1, not-other _ _ _ _ is.0.0)
+
+pub registers_and_back-returns {𝓁} : registers_and_back-returns-goal {𝓁}
+registers_and_back-returns known =
+    let is = known.encode_registers-bytes.ensures.answer in
+    let same : (w : List ℕ) → AreRegisters known.encode_registers-bytes.result 9 (length known.args.values.now) w → known.args.values.now ≡ w =
+        λ w. same-registers known.encode_registers-bytes.result 9 _ known.args.values.now w is.0.1 is.5 in
+    grind (known.read_answer.ensures, is, same, whole-frame _ _ _ _ is.0.0 is.0.1, not-other _ _ _ _ is.0.0)
+
+-- The functions of `writes`.
+
+pub same-word : (bytes : List ℕ) (i x y : ℕ) → i + 1 < length bytes → Word bytes i x → Word bytes i y → x ≡ y
+same-word bytes i x y inside one other =
+    let (a , at-a) = has_some bytes i omega in
+    let (b , at-b) = has_some bytes (i + 1) omega in
+    one a b at-a at-b ∙ sym (other a b at-a at-b)
+
+pub no-echo : (bytes : List ℕ) (t u f s v t' size u' : ℕ) → IsHeader bytes t' size u' → size ≤ length bytes
+    → ((g : ℕ) → t' ≡ t → u' ≡ u → MayWrite f v → get_elem? bytes 7 ≡ Some g
+        → ((g ≡ f + 128) × (size ≡ 9)) ⊎ ((g ≡ f) × (size ≡ 12) × Word bytes 8 s × Word bytes 10 v) → ⊥)
+    → NotEcho bytes t u f s v
+no-echo bytes t u f s v t' size u' here whole fails =
+    ( whole-is bytes t' size u' here whole
+    , (λ is. let same = same-header bytes t' size u' t 12 u here is.1.0.0 in
+        fails f same.0 same.2 is.0 is.1.1 (inr (refl, same.1, is.1.2, is.1.3)))
+    , (λ c is. let same = same-header bytes t' size u' t 9 u here is.1.0 in
+        fails (f + 128) same.0 same.2 is.0 is.2 (inl (refl, same.1)))
+    )
+
+abbrev pub coil-number : Bool → ℕ
+coil-number on = cond on 65280 0
+
+pub coil-is : (on : Bool) → (coil-number on ≡ 0) ⊎ (coil-number on ≡ 65280)
+coil-is true = inr refl
+coil-is false = inl refl
+
+pub no-write : (bytes : List ℕ) (t size u : ℕ) → IsHeader bytes t size u → size ≤ length bytes
+    → ((f s v : ℕ) → get_elem? bytes 7 ≡ Some f → Word bytes 8 s → Word bytes 10 v → MayWrite f v
+        → ((f ≤ 6) × (size ≡ 12)) ⊎ (((f ≡ 15) × (size ≡ 13 + (v + 7) / 8) × (get_elem? bytes 12 ≡ Some ((v + 7) / 8)))
+            ⊎ ((f ≡ 16) × (size ≡ 13 + 2 * v) × (get_elem? bytes 12 ≡ Some (2 * v)))) → ⊥)
+    → NotWrite bytes
+no-write bytes t size u here whole fails =
+    ( whole-is bytes t size u here whole
+    , (λ t' u' a on is. let same = same-header bytes t size u t' 12 u' here is.0.0 in
+        fails 5 a (cond on 65280 0) is.1 is.2 is.3 (inl (refl, coil-is on)) (inl (omega, same.1)))
+    , (λ t' u' a v is. let same = same-header bytes t size u t' 12 u' here is.0.0 in
+        fails 6 a v is.1 is.2 is.3 (inr (inl refl)) (inl (omega, same.1)))
+    , (λ t' u' s v is. let same = same-header bytes t size u t' _ u' here is.0.0 in
+        fails 15 s (length v) is.1 is.2 is.3 is.5 (inr (inl (refl, same.1, is.4))))
+    , (λ t' u' s v is. let same = same-header bytes t size u t' _ u' here is.0.0 in
+        fails 16 s (length v) is.1 is.2 is.3 is.5 (inr (inr (refl, same.1, is.4))))
+    )
+
+pub writes-read_echo-returns-then-size-ne12-clause-wrong {𝓁} : writes-read_echo-returns-then-size-ne12-clause-wrong-goal {𝓁}
+writes-read_echo-returns-then-size-ne12-clause-wrong known _ =
+    let is = known.header.ensures.good _ _ _ known.in-Good.is in
+    (no-echo _ _ _ _ _ _ _ _ _ is omega (λ g same-t same-u may at-g way. grind), subst (Word _ 0) omega is.3)
+
+pub writes-read_write-returns-then-size-lt12-clause-other {𝓁} : writes-read_write-returns-then-size-lt12-clause-other-goal {𝓁}
+writes-read_write-returns-then-size-lt12-clause-other known _ =
+    no-write _ _ _ _ (known.header.ensures.good _ _ _ known.in-Good.is) omega
+        λ f s v at-f at-s at-v may way. grind
+
+pub writes-read_write-returns-then-size-ne12-clause-other {𝓁} : writes-read_write-returns-then-size-ne12-clause-other-goal {𝓁}
+writes-read_write-returns-then-size-ne12-clause-other known _ =
+    no-write _ _ _ _ (known.header.ensures.good _ _ _ known.in-Good.is) omega
+        λ f s v at-f at-s at-v may way. grind
+
+pub writes-read_write-returns-then-bytes-data-clause-other {𝓁} : writes-read_write-returns-then-bytes-data-clause-other-goal {𝓁}
+writes-read_write-returns-then-bytes-data-clause-other known _ =
+    no-write _ _ _ _ (known.header.ensures.good _ _ _ known.in-Good.is) omega
+        λ f s v at-f at-s at-v may way. grind
+
+pub same-coil : (one other : Bool) → coil-number one ≡ coil-number other → one ≡ other
+same-coil true true _ = refl
+same-coil false false _ = refl
+same-coil true false e = absurd (omega (e))
+same-coil false true e = absurd (omega (e))
+
+-- What `read_write` can say of a frame, one case after the other.
+pub each-write : (P : Type 0) (said : Write)
+    → ((t u a : ℕ) (on : Bool) → said ≡ Write.Coil t u a on → P) → ((t u a v : ℕ) → said ≡ Write.Register t u a v → P)
+    → ((t u s : ℕ) (v : List Bool) → said ≡ Write.Coils t u s v → P)
+    → ((t u s : ℕ) (v : List ℕ) → said ≡ Write.Registers t u s v → P) → (said ≡ Write.Bad → P) → (said ≡ Write.Other → P) → (said ≡ Write.More → P) → P
+each-write _ (Write.Coil t u a on) f _ _ _ _ _ _ = f t u a on refl
+each-write _ (Write.Register t u a v) _ f _ _ _ _ _ = f t u a v refl
+each-write _ (Write.Coils t u s v) _ _ f _ _ _ _ = f t u s v refl
+each-write _ (Write.Registers t u s v) _ _ _ f _ _ _ = f t u s v refl
+each-write _ Write.Bad _ _ _ _ f _ _ = f refl
+each-write _ Write.Other _ _ _ _ _ f _ = f refl
+each-write _ Write.More _ _ _ _ _ _ f = f refl
+
+pub writes-coil_and_back-returns {𝓁} : writes-coil_and_back-returns-goal {𝓁}
+writes-coil_and_back-returns known =
+    let bytes = known.deref.result.now in
+    let value = known.args.on in
+    let is : IsSetCoil bytes known.args.transaction known.args.unit known.args.address value = grind in
+    let whole = whole-frame bytes _ _ _ is.0.0 is.0.1 in
+    each-write _ known.read_write.result
+        (λ t u a on said.
+            let found = known.read_write.ensures.coil t u a on said in
+            let same = same-header bytes _ _ _ _ _ _ is.0.0 found.0.0 in
+            let same-place = same-word bytes 8 _ _ omega is.2 found.2 in
+            let same-value = same-coil value on (same-word bytes 10 _ _ omega is.3 found.3) in
+            grind (said, same.0, same.2, same-place, same-value))
+        (λ t u a v said. absurd (grind only (is.1, (known.read_write.ensures.register t u a v said).1)))
+        (λ t u s v said. absurd (grind only (is.1, (known.read_write.ensures.coils t u s v said).1)))
+        (λ t u s v said. absurd (grind only (is.1, (known.read_write.ensures.registers t u s v said).1)))
+        (λ said. absurd (whole.0 (known.read_write.ensures.bad said)))
+        (λ said. let other = known.read_write.ensures.other said in absurd (other.1 _ _ _ _ is))
+        (λ said. absurd (whole.1 (known.read_write.ensures.more said)))
+
+pub writes-register_and_back-returns {𝓁} : writes-register_and_back-returns-goal {𝓁}
+writes-register_and_back-returns known =
+    let bytes = known.deref.result.now in
+    let value = known.args.value in
+    let is : IsSetRegister bytes known.args.transaction known.args.unit known.args.address value = grind in
+    let whole = whole-frame bytes _ _ _ is.0.0 is.0.1 in
+    each-write _ known.read_write.result
+        (λ t u a on said. absurd (grind only (is.1, (known.read_write.ensures.coil t u a on said).1)))
+        (λ t u a v said.
+            let found = known.read_write.ensures.register t u a v said in
+            let same = same-header bytes _ _ _ _ _ _ is.0.0 found.0.0 in
+            let same-place = same-word bytes 8 _ _ omega is.2 found.2 in
+            let same-value = same-word bytes 10 _ _ omega is.3 found.3 in
+            grind (said, same.0, same.2, same-place, same-value))
+        (λ t u s v said. absurd (grind only (is.1, (known.read_write.ensures.coils t u s v said).1)))
+        (λ t u s v said. absurd (grind only (is.1, (known.read_write.ensures.registers t u s v said).1)))
+        (λ said. absurd (whole.0 (known.read_write.ensures.bad said)))
+        (λ said. let other = known.read_write.ensures.other said in absurd (other.2 _ _ _ _ is))
+        (λ said. absurd (whole.1 (known.read_write.ensures.more said)))
+
+pub writes-coils_and_back-returns {𝓁} : writes-coils_and_back-returns-goal {𝓁}
+writes-coils_and_back-returns known =
+    let bytes = known.deref.result.now in
+    let value = known.args.values.now in
+    let is : IsSetCoils bytes known.args.transaction known.args.unit known.args.start value =
+        subst (λ it. IsSetCoils it known.args.transaction known.args.unit known.args.start value)
+            (grind) known.set_coils-bytes.ensures.request in
+    let whole = whole-frame bytes _ _ _ is.0.0 is.0.1 in
+    each-write _ known.read_write.result
+        (λ t u a on said. absurd (grind only (is.1, (known.read_write.ensures.coil t u a on said).1)))
+        (λ t u a v said. absurd (grind only (is.1, (known.read_write.ensures.register t u a v said).1)))
+        (λ t u s v said.
+            let found = known.read_write.ensures.coils t u s v said in
+            let same = same-header bytes _ _ _ _ _ _ is.0.0 found.0.0 in
+            let same-place = same-word bytes 8 _ _ omega is.2 found.2 in
+            let size = same-word bytes 10 _ _ omega is.3 found.3 in
+            let same-value = same-bits bytes 13 (length value) value v is.0.1 is.6
+                (subst (λ it. AreBits bytes 13 it v) (sym size) found.6) in
+            grind (said, same.0, same.2, same-place, same-value))
+        (λ t u s v said. absurd (grind only (is.1, (known.read_write.ensures.registers t u s v said).1)))
+        (λ said. absurd (whole.0 (known.read_write.ensures.bad said)))
+        (λ said. let other = known.read_write.ensures.other said in absurd (other.3 _ _ _ _ is))
+        (λ said. absurd (whole.1 (known.read_write.ensures.more said)))
+
+pub writes-registers_and_back-returns {𝓁} : writes-registers_and_back-returns-goal {𝓁}
+writes-registers_and_back-returns known =
+    let bytes = known.deref.result.now in
+    let value = known.args.values.now in
+    let is : IsSetRegisters bytes known.args.transaction known.args.unit known.args.start value =
+        subst (λ it. IsSetRegisters it known.args.transaction known.args.unit known.args.start value)
+            (grind) known.set_registers-bytes.ensures.request in
+    let whole = whole-frame bytes _ _ _ is.0.0 is.0.1 in
+    each-write _ known.read_write.result
+        (λ t u a on said. absurd (grind only (is.1, (known.read_write.ensures.coil t u a on said).1)))
+        (λ t u a v said. absurd (grind only (is.1, (known.read_write.ensures.register t u a v said).1)))
+        (λ t u s v said. absurd (grind only (is.1, (known.read_write.ensures.coils t u s v said).1)))
+        (λ t u s v said.
+            let found = known.read_write.ensures.registers t u s v said in
+            let same = same-header bytes _ _ _ _ _ _ is.0.0 found.0.0 in
+            let same-place = same-word bytes 8 _ _ omega is.2 found.2 in
+            let size = same-word bytes 10 _ _ omega is.3 found.3 in
+            let same-value = same-registers bytes 13 (length value) value v is.0.1 is.6
+                (subst (λ it. AreRegisters bytes 13 it v) (sym size) found.6) in
+            grind (said, same.0, same.2, same-place, same-value))
+        (λ said. absurd (whole.0 (known.read_write.ensures.bad said)))
+        (λ said. let other = known.read_write.ensures.other said in absurd (other.4 _ _ _ _ is))
+        (λ said. absurd (whole.1 (known.read_write.ensures.more said)))

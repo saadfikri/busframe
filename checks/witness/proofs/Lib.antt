@@ -1,0 +1,128 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌
+from Rattle.busframe.specs use IsBits, IsRegisters
+from Rattle.busframe.types use writes-Write as Write
+from Rattle.busframe.specs.Writes use IsSetCoil, IsSetCoils, IsSetRegister, IsSetRegisters
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.witness.crate.needs use
+    answer_bits-returns-goal, answer_bits_and_more-returns-goal, answer_registers-returns-goal,
+    one_bit-returns-goal, one_coil-returns-goal, first_coil-returns-goal, first_register-returns-goal,
+    a_coil_is_a_write-returns-goal, a_register_is_a_write-returns-goal, coils_are_a_write-returns-goal,
+    registers_are_a_write-returns-goal
+from RattleGenerated.Prelude use Bool, Some, eqb, false, true
+from native.List use get_elem?, length
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub ruleset default_tactic = (auto)
+
+three : {A : Type 0} (v : List A) (a b c : A) → length v ≡ 3
+    → get_elem? v 0 ≡ Some a → get_elem? v 1 ≡ Some b → get_elem? v 2 ≡ Some c → v ≡ [ a, b, c ]
+three [] _ _ _ size _ _ _ = absurd (omega only size)
+three (_ ∷ []) _ _ _ size _ _ _ = absurd (omega only size)
+three (_ ∷ _ ∷ []) _ _ _ size _ _ _ = absurd (omega only size)
+three (_ ∷ _ ∷ _ ∷ []) _ _ _ _ x y z = grind (x, y, z)
+three (_ ∷ _ ∷ _ ∷ _ ∷ _) _ _ _ size _ _ _ = absurd (omega only size)
+
+below-3 : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → (i : ℕ) → i < 3 → P i
+below-3 _ x _ _ zero _ = x
+below-3 _ _ y _ (suc zero) _ = y
+below-3 _ _ _ z (suc (suc zero)) _ = z
+below-3 _ _ _ _ (suc (suc (suc _))) below = absurd (omega only below)
+
+pub answer_bits-returns {𝓁} : answer_bits-returns-goal {𝓁}
+answer_bits-returns known =
+    let bytes = [ 0, 1, 0, 0, 0, 4, 1, 1, 1, 5 ] in
+    let one : (v : List Bool) → IsBits bytes 1 1 1 3 v → v ≡ [ true, false, true ] = λ v is.
+        three v true false true is.5.0 (is.5.1 0 5 omega refl) (is.5.1 1 5 omega refl) (is.5.1 2 5 omega refl) in
+    let values : (i : ℕ) → i < 3 → (b : ℕ) → get_elem? bytes (9 + i / 8) ≡ Some b
+        → get_elem? [ true, false, true ] i ≡ Some (eqb (b / 2 ^ (i % 8) % 2) 1) =
+        below-3 (λ i. (b : ℕ) → get_elem? bytes (9 + i / 8) ≡ Some b
+            → get_elem? [ true, false, true ] i ≡ Some (eqb (b / 2 ^ (i % 8) % 2) 1))
+            (λ b at. grind (at)) (λ b at. grind (at)) (λ b at. grind (at)) in
+    let yes : IsBits bytes 1 1 1 3 [ true, false, true ] =
+        (grind, omega, omega, refl, refl, (refl, λ i b below. values i below b)) in
+    grind (known.read_answer.ensures, one, yes)
+
+pub answer_bits_and_more-returns {𝓁} : answer_bits_and_more-returns-goal {𝓁}
+answer_bits_and_more-returns known =
+    let bytes = [ 0, 1, 0, 0, 0, 4, 1, 1, 1, 253 ] in
+    let one : (v : List Bool) → IsBits bytes 1 1 1 3 v → v ≡ [ true, false, true ] = λ v is.
+        three v true false true is.5.0 (is.5.1 0 253 omega refl) (is.5.1 1 253 omega refl) (is.5.1 2 253 omega refl) in
+    let values : (i : ℕ) → i < 3 → (b : ℕ) → get_elem? bytes (9 + i / 8) ≡ Some b
+        → get_elem? [ true, false, true ] i ≡ Some (eqb (b / 2 ^ (i % 8) % 2) 1) =
+        below-3 (λ i. (b : ℕ) → get_elem? bytes (9 + i / 8) ≡ Some b
+            → get_elem? [ true, false, true ] i ≡ Some (eqb (b / 2 ^ (i % 8) % 2) 1))
+            (λ b at. grind (at)) (λ b at. grind (at)) (λ b at. grind (at)) in
+    let yes : IsBits bytes 1 1 1 3 [ true, false, true ] =
+        (grind, omega, omega, refl, refl, (refl, λ i b below. values i below b)) in
+    grind (known.read_answer.ensures, one, yes)
+
+pub answer_registers-returns {𝓁} : answer_registers-returns-goal {𝓁}
+answer_registers-returns known =
+    let bytes = [ 0, 1, 0, 0, 0, 9, 1, 3, 6, 2, 43, 0, 0, 0, 100 ] in
+    let one : (v : List ℕ) → IsRegisters bytes 1 1 3 3 v → v ≡ [ 555, 0, 100 ] = λ v is.
+        three v 555 0 100 is.5.0 (is.5.1 0 2 43 omega refl refl) (is.5.1 1 0 0 omega refl refl)
+            (is.5.1 2 0 100 omega refl refl) in
+    let values : (i : ℕ) → i < 3 → (a b : ℕ) → get_elem? bytes (9 + 2 * i) ≡ Some a → get_elem? bytes (9 + 2 * i + 1) ≡ Some b
+        → get_elem? [ 555, 0, 100 ] i ≡ Some (a * 256 + b) =
+        below-3 (λ i. (a b : ℕ) → get_elem? bytes (9 + 2 * i) ≡ Some a → get_elem? bytes (9 + 2 * i + 1) ≡ Some b
+            → get_elem? [ 555, 0, 100 ] i ≡ Some (a * 256 + b))
+            (λ a b high low. grind (high, low)) (λ a b high low. grind (high, low)) (λ a b high low. grind (high, low)) in
+    let yes : IsRegisters bytes 1 1 3 3 [ 555, 0, 100 ] =
+        (grind, omega, omega, refl, refl, (refl, λ i a b below. values i below a b)) in
+    grind (known.read_answer.ensures, one, yes)
+
+pub one_bit-returns {𝓁} : one_bit-returns-goal {𝓁}
+one_bit-returns known = λ b at. known.encode_bits.ensures.zeros 1 b omega at
+
+pub one_coil-returns {𝓁} : one_coil-returns-goal {𝓁}
+one_coil-returns known = λ b at. known.set_coils.ensures.zeros 1 b omega at
+
+pub first_coil-returns {𝓁} : first_coil-returns-goal {𝓁}
+first_coil-returns known = λ b at. grind (known.set_coils.ensures.request.6.1 0 b omega at)
+
+pub first_register-returns {𝓁} : first_register-returns-goal {𝓁}
+first_register-returns known = λ a b high low. grind (known.set_registers.ensures.request.6.1 0 a b omega high low)
+
+pub a_coil_is_a_write-returns {𝓁} : a_coil_is_a_write-returns-goal {𝓁}
+a_coil_is_a_write-returns known =
+    let yes : IsSetCoil [ 0, 1, 0, 0, 0, 6, 1, 5, 0, 172, 255, 0 ] 1 1 172 true = (grind, refl, grind, grind) in
+    let no : ¬ (known.read_write.result ≡ Write.Other) = λ is. (known.read_write.ensures.other is).1 1 1 172 true yes in
+    grind (known.not_other.ensures, no)
+
+pub a_register_is_a_write-returns {𝓁} : a_register_is_a_write-returns-goal {𝓁}
+a_register_is_a_write-returns known =
+    let yes : IsSetRegister [ 0, 1, 0, 0, 0, 6, 1, 6, 0, 1, 0, 3 ] 1 1 1 3 = (grind, refl, grind, grind) in
+    let no : ¬ (known.read_write.result ≡ Write.Other) = λ is. (known.read_write.ensures.other is).2 1 1 1 3 yes in
+    grind (known.not_other.ensures, no)
+
+below-1 : (P : ℕ → Type 0) → P 0 → (i : ℕ) → i < 1 → P i
+below-1 _ x zero _ = x
+below-1 _ _ (suc _) below = absurd (omega only below)
+
+pub coils_are_a_write-returns {𝓁} : coils_are_a_write-returns-goal {𝓁}
+coils_are_a_write-returns known =
+    let bytes = [ 0, 1, 0, 0, 0, 8, 1, 15, 0, 19, 0, 1, 1, 1 ] in
+    let values : (i : ℕ) → i < 1 → (b : ℕ) → get_elem? bytes (13 + i / 8) ≡ Some b
+        → get_elem? [ true ] i ≡ Some (eqb (b / 2 ^ (i % 8) % 2) 1) =
+        below-1 (λ i. (b : ℕ) → get_elem? bytes (13 + i / 8) ≡ Some b
+            → get_elem? [ true ] i ≡ Some (eqb (b / 2 ^ (i % 8) % 2) 1)) (λ b at. grind (at)) in
+    let yes : IsSetCoils bytes 1 1 19 [ true ] =
+        (grind, refl, grind, grind, refl, grind, (refl, λ i b below. values i below b)) in
+    let no : ¬ (known.read_write.result ≡ Write.Other) = λ is. (known.read_write.ensures.other is).3 1 1 19 [ true ] yes in
+    grind (known.not_other.ensures, no)
+
+pub registers_are_a_write-returns {𝓁} : registers_are_a_write-returns-goal {𝓁}
+registers_are_a_write-returns known =
+    let bytes = [ 0, 1, 0, 0, 0, 9, 1, 16, 0, 1, 0, 1, 2, 0, 10 ] in
+    let values : (i : ℕ) → i < 1 → (a b : ℕ) → get_elem? bytes (13 + 2 * i) ≡ Some a
+        → get_elem? bytes (13 + 2 * i + 1) ≡ Some b → get_elem? [ 10 ] i ≡ Some (a * 256 + b) =
+        below-1 (λ i. (a b : ℕ) → get_elem? bytes (13 + 2 * i) ≡ Some a → get_elem? bytes (13 + 2 * i + 1) ≡ Some b
+            → get_elem? [ 10 ] i ≡ Some (a * 256 + b)) (λ a b high low. grind (high, low)) in
+    let yes : IsSetRegisters bytes 1 1 1 [ 10 ] =
+        (grind, refl, grind, grind, refl, grind, (refl, λ i a b below. values i below a b)) in
+    let no : ¬ (known.read_write.result ≡ Write.Other) = λ is. (known.read_write.ensures.other is).4 1 1 1 [ 10 ] yes in
+    grind (known.not_other.ensures, no)

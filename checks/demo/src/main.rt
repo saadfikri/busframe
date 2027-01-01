@@ -1,0 +1,78 @@
+//! Reads a few frames that are written here, and says what each one is.
+
+use busframe::writes::{Echo, Write, coil, read_echo, read_write, set_coil, set_registers};
+use busframe::{
+    Answer, Frame, bits_and_back, read_answer, read_request, registers_and_back, there_and_back,
+};
+
+#[total]
+fn name(frame: &Frame) -> &'static str {
+    match frame {
+        Frame::More => "not a whole frame yet",
+        Frame::Bad => "not Modbus",
+        Frame::Other => "to be answered with an exception",
+        Frame::Read { .. } => "a request to read",
+    }
+}
+
+#[total]
+fn answer_name(answer: &Answer) -> &'static str {
+    match answer {
+        Answer::More => "not a whole frame yet",
+        Answer::Bad => "not Modbus",
+        Answer::Other => "about another request",
+        Answer::Wrong => "a wrong answer to this request",
+        Answer::Bits { .. } => "bits",
+        Answer::Registers { .. } => "registers",
+        Answer::Exception { .. } => "an exception",
+    }
+}
+
+#[total]
+fn echo_name(echo: &Echo) -> &'static str {
+    match echo {
+        Echo::More => "not a whole frame yet",
+        Echo::Bad => "not Modbus",
+        Echo::Other => "about another request",
+        Echo::Wrong => "a wrong echo of this write",
+        Echo::Done { .. } => "the device says that it wrote",
+        Echo::Exception { .. } => "an exception",
+    }
+}
+
+#[total]
+fn write_name(write: &Write) -> &'static str {
+    match write {
+        Write::More => "not a whole frame yet",
+        Write::Bad => "not Modbus",
+        Write::Other => "to be answered with an exception",
+        Write::Coil { .. } => "one coil",
+        Write::Register { .. } => "one register",
+        Write::Coils { .. } => "several coils",
+        Write::Registers { .. } => "several registers",
+    }
+}
+
+#[unconfined]
+fn main() {
+    // The example of the TCP/IP guide, section 4.4.1.2: one register, at address 4.
+    println!("guide: {}", name(&read_request(&[0x15, 0x01, 0, 0, 0, 6, 0xff, 3, 0, 4, 0, 1])));
+    println!("cut: {}", name(&read_request(&[0x15, 0x01, 0, 0, 0, 6, 0xff, 3, 0, 4, 0])));
+    println!("length 255: {}", name(&read_request(&[0x15, 0x01, 0, 0, 0, 255, 0xff, 3, 0, 4, 0, 1])));
+    println!("function 6: {}", name(&read_request(&[0x15, 0x01, 0, 0, 0, 6, 0xff, 6, 0, 4, 0, 1])));
+    println!("there and back: {}", name(&there_and_back(1, 1, 3, 107, 3)));
+    // The answer of the protocol's section 6.3: three registers.
+    let bytes = [0, 1, 0, 0, 0, 9, 1, 3, 6, 0x02, 0x2b, 0, 0, 0, 0x64];
+    println!("answer: {}", answer_name(&read_answer(1, 1, 3, 3, &bytes)));
+    println!("answer to request 2: {}", answer_name(&read_answer(2, 1, 3, 3, &bytes)));
+    println!("answer to a request for 4: {}", answer_name(&read_answer(1, 1, 3, 4, &bytes)));
+    println!("exception: {}", answer_name(&read_answer(1, 1, 1, 1, &[0, 1, 0, 0, 0, 3, 1, 0x81, 2])));
+    println!("registers and back: {}", answer_name(&registers_and_back(1, 1, 3, &[555, 0, 100])));
+    println!("bits and back: {}", answer_name(&bits_and_back(1, 1, 1, &[true, false, true])));
+    // Section 6.5: the echo of a write to one coil is the request itself.
+    let request = set_coil(1, 1, 0xac, true);
+    println!("write: {}", write_name(&read_write(&request)));
+    println!("echo: {}", echo_name(&read_echo(1, 1, 5, 0xac, coil(true), &request)));
+    println!("echo of coil 0xad: {}", echo_name(&read_echo(1, 1, 5, 0xad, coil(true), &request)));
+    println!("write several: {}", write_name(&read_write(&set_registers(1, 1, 1, &[10, 258]))));
+}

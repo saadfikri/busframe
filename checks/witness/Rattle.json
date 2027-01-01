@@ -1,0 +1,10 @@
+{
+  "name": "witness",
+  "version": "0.1.0",
+  "crates": {
+    "witness": {"path": ".", "deps": ["std", "busframe", "busframe_client"]}
+  },
+  "packages": {
+    "busframe": {"version": "0.1.0", "path": "../.."}
+  }
+}

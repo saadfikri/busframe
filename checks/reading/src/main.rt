@@ -1,0 +1,40 @@
+//! Reads two registers of a device on this machine, port 15503, writes one, and reads them again. It is proved as a whole program.
+//! `two` and `change` have no panic, whatever the device sends. `main` prints, and `println!` has one if nobody can read it.
+
+use busframe_client::{Client, Writer};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+/// Two are asked for, so the contract of the client says that both are there.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn two(client: &mut Client) -> Option<(u16, u16)> {
+    match client.read_holding_registers(1, 0, 2) {
+        Ok(values) => Some((values[0], values[1])),
+        Err(_) => None,
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn change(writer: &mut Writer, value: u16) -> bool {
+    match writer.write_register(1, 1, value) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+#[unconfined]
+fn main() {
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 15503);
+    let Ok(client) = Client::connect(address, Duration::from_secs(5)) else {
+        println!("no connection");
+        return;
+    };
+    let mut writer = client.into_writer();
+    println!("{:?}", two(writer.client()));
+    println!("the device says that it wrote: {}", change(&mut writer, 258));
+    println!("{:?}", two(writer.client()));
+}

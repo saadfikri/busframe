@@ -1,0 +1,398 @@
+//! A Modbus TCP client over one connection, one request at a time. It blocks, and it runs no thread.
+//!
+//! `busframe` is proved and decides what each frame is. This crate has the connection and the clock. What is proved of it:
+//! it has no panic of its own, it asks `busframe` only for what the protocol has, and the values that it returns are as many
+//! as were asked for. That it stops in time, and sends each write once, is tested and not proved.
+//!
+//! - **It never repeats a request.** After any error but `Error::Exception` and `Error::NoSuchRequest` it has closed the
+//!   connection, and each call answers `Error::Closed` until the caller calls `reconnect`. So a late answer dies with its
+//!   connection, and can't be taken for the answer to a newer request.
+//! - **Only a `Writer` can change the device.** A `Client` has no method that does. This holds by the code and the tests. The
+//!   proof doesn't see what goes out, nor that a read asks for the right function and address.
+//! - Modbus TCP has no password, no signature and no secret. Who can reach the device can do all of this too.
+
+use busframe::{Answer, Header, addresses_exist, allowed, encode_request, header, read_answer};
+use std::fmt;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+mod writer;
+
+ghost { from native.List use length };
+ghost { from Rattle.busframe.types use Answer };
+
+pub use writer::{WriteError, Writer};
+
+/// Why there are no values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The protocol has no such request: the count is 0 or too large, or an address is past the last one. Nothing was sent.
+    NoSuchRequest,
+    /// The connection was closed before this call, by an error or by `close`. This call sent nothing. If the one before gave
+    /// `WriteError::Unknown`, that is still so. Call `reconnect`.
+    Closed,
+    /// The whole answer was not there in time.
+    Timeout,
+    /// The device closed the connection, or the system gave an error.
+    Lost,
+    /// Bytes that are no Modbus frame.
+    NotModbus,
+    /// An answer to this request with another unit, function, or size.
+    WrongAnswer,
+    /// The exception with this code. The connection stays open. 1: no such function. 2: no such address. 3: no such value.
+    /// 4: the device failed. 5: it is still working. 6: it is busy. 10 and 11: a gateway could not reach it.
+    Exception(u8),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::NoSuchRequest => out.write_str("the protocol has no such request"),
+            Error::Closed => out.write_str("the connection was closed before"),
+            Error::Timeout => out.write_str("no whole answer came in time"),
+            Error::Lost => out.write_str("the connection was lost"),
+            Error::NotModbus => out.write_str("what came is not Modbus TCP"),
+            Error::WrongAnswer => out.write_str("the answer is not the one to this request"),
+            Error::Exception(code) => write!(out, "the device answered with exception {}", code),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A connection that can only read.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+#[unconfined]
+pub struct Client {
+    address: SocketAddr,
+    timeout: Duration,
+    stream: Option<TcpStream>,
+    /// The transaction of the next request. It comes again after 65,536 requests, and each of them had its answer by then,
+    /// since a request without one closes the connection.
+    next: u16,
+    /// Bytes that came after the last answer, or a part of the next one.
+    rest: Vec<u8>,
+}
+
+impl Client {
+    /// Connects. `timeout` is for the connection, and then for each request as a whole.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn connect(address: SocketAddr, timeout: Duration) -> std::io::Result<Client> {
+        let stream = open(&address, timeout)?;
+        Ok(Client {
+            address,
+            timeout,
+            stream: Some(stream),
+            next: 1,
+            rest: Vec::new(),
+        })
+    }
+
+    /// Closes the connection if it is open, and connects again. It sends nothing.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn reconnect(&mut self) -> std::io::Result<()> {
+        self.close();
+        self.stream = Some(open(&self.address, self.timeout)?);
+        Ok(())
+    }
+
+    /// Closes the connection.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn close(&mut self) {
+        self.stream = None;
+        self.rest = Vec::new();
+    }
+
+    /// Whether this side has the connection open. That the other side has closed it, only the next request finds out.
+    #[total]
+    pub fn is_open(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Function 1, for 1 to 2000 coils. Addresses count from 0.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn read_coils(&mut self, unit: u8, start: u16, count: u16) -> Result<Vec<bool>, Error>
+        ensures { (values : List Bool) → result ≡ Ok values → length values ≡ count }
+    {
+        self.ask_bits(unit, 1, start, count)
+    }
+
+    /// Function 2, for 1 to 2000 inputs.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn read_discrete_inputs(
+        &mut self,
+        unit: u8,
+        start: u16,
+        count: u16,
+    ) -> Result<Vec<bool>, Error>
+        ensures { (values : List Bool) → result ≡ Ok values → length values ≡ count }
+    {
+        self.ask_bits(unit, 2, start, count)
+    }
+
+    /// Function 3, for 1 to 125 registers.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn read_holding_registers(
+        &mut self,
+        unit: u8,
+        start: u16,
+        count: u16,
+    ) -> Result<Vec<u16>, Error>
+        ensures { (values : List ℕ) → result ≡ Ok values → length values ≡ count }
+    {
+        self.ask_registers(unit, 3, start, count)
+    }
+
+    /// Function 4, for 1 to 125 registers.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn read_input_registers(
+        &mut self,
+        unit: u8,
+        start: u16,
+        count: u16,
+    ) -> Result<Vec<u16>, Error>
+        ensures { (values : List ℕ) → result ≡ Ok values → length values ≡ count }
+    {
+        self.ask_registers(unit, 4, start, count)
+    }
+
+    /// Gives up the promise that this connection only reads.
+    #[total]
+    pub fn into_writer(self) -> Writer {
+        Writer::new(self)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn ask_bits(
+        &mut self,
+        unit: u8,
+        function: u8,
+        start: u16,
+        count: u16,
+    ) -> Result<Vec<bool>, Error>
+        ensures { (values : List Bool) → result ≡ Ok values → length values ≡ count }
+    {
+        match self.ask(unit, function, start, count)? {
+            Answer::Bits { values, .. } => Ok(values),
+            _ => Err(self.fail(Error::WrongAnswer)),
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn ask_registers(
+        &mut self,
+        unit: u8,
+        function: u8,
+        start: u16,
+        count: u16,
+    ) -> Result<Vec<u16>, Error>
+        ensures { (values : List ℕ) → result ≡ Ok values → length values ≡ count }
+    {
+        match self.ask(unit, function, start, count)? {
+            Answer::Registers { values, .. } => Ok(values),
+            _ => Err(self.fail(Error::WrongAnswer)),
+        }
+    }
+
+    /// Sends one request to read, and waits for its answer.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn ask(&mut self, unit: u8, function: u8, start: u16, count: u16) -> Result<Answer, Error>
+        ensures bits { (values : List Bool) → result ≡ Ok (Answer.Bits values) → length values ≡ count }
+        ensures registers { (values : List ℕ) → result ≡ Ok (Answer.Registers values) → length values ≡ count }
+    {
+        if !allowed(function, count) || !addresses_exist(start, count) {
+            return Err(Error::NoSuchRequest);
+        }
+        let begun = self.begin()?;
+        let transaction = self.transaction();
+        self.send(
+            &encode_request(transaction, unit, function, start, count),
+            begun,
+        )?;
+        loop {
+            match read_answer(transaction, unit, function, count, &self.rest) {
+                Answer::More => self.receive(begun)?,
+                Answer::Other => self.skip(),
+                Answer::Bad => return Err(self.fail(Error::NotModbus)),
+                Answer::Wrong => return Err(self.fail(Error::WrongAnswer)),
+                Answer::Exception { code, .. } => {
+                    self.skip();
+                    return Err(Error::Exception(code));
+                }
+                answer => {
+                    self.skip();
+                    return Ok(answer);
+                }
+            }
+        }
+    }
+
+    /// The time when a request begins, if there is a connection.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn begin(&mut self) -> Result<Instant, Error> {
+        if self.stream.is_none() {
+            return Err(Error::Closed);
+        }
+        match Instant::try_now() {
+            Ok(now) => Ok(now),
+            Err(_) => Err(self.fail(Error::Lost)),
+        }
+    }
+
+    #[total]
+    fn transaction(&mut self) -> u16 {
+        let transaction = self.next;
+        self.next = transaction.wrapping_add(1);
+        transaction
+    }
+
+    /// What is left of the time of a request, and never 0.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn left(&self, begun: Instant) -> Result<Duration, Error> {
+        match Instant::try_now() {
+            Ok(now) => match self
+                .timeout
+                .checked_sub(now.saturating_duration_since(begun))
+            {
+                Some(left) if left > Duration::ZERO => Ok(left),
+                _ => Err(Error::Timeout),
+            },
+            Err(_) => Err(Error::Lost),
+        }
+    }
+
+    /// Sends all of the bytes. If it gives an error, the last of them was not sent, and the connection is closed.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn send(&mut self, bytes: &[u8], begun: Instant) -> Result<(), Error> {
+        let mut rest = bytes;
+        while rest.len() > 0 {
+            match self.send_some(rest, begun) {
+                Ok(more) => rest = &rest[more..],
+                Err(error) => return Err(self.fail(error)),
+            }
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn send_some(&mut self, bytes: &[u8], begun: Instant) -> Result<usize, Error>
+        ensures { (more : ℕ) → result ≡ Ok more → more ≤ length bytes.now }
+    {
+        let left = self.left(begun)?;
+        let Some(stream) = &mut self.stream else {
+            return Err(Error::Closed)
+        };
+        if stream.set_write_timeout(Some(left)).is_err() {
+            return Err(Error::Lost);
+        }
+        match stream.write(bytes) {
+            Ok(0) => Err(Error::Lost),
+            Ok(more) => Ok(more),
+            Err(error) => waited(error.kind()),
+        }
+    }
+
+    /// Waits for more bytes, and puts them after the others.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn receive(&mut self, begun: Instant) -> Result<(), Error> {
+        match self.receive_some(begun) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(self.fail(error)),
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn receive_some(&mut self, begun: Instant) -> Result<usize, Error> {
+        let left = self.left(begun)?;
+        let Some(stream) = &mut self.stream else {
+            return Err(Error::Closed)
+        };
+        if stream.set_read_timeout(Some(left)).is_err() {
+            return Err(Error::Lost);
+        }
+        let mut bytes = [0u8; 260];
+        match stream.read(&mut bytes) {
+            Ok(0) => Err(Error::Lost),
+            Ok(more) => {
+                self.rest.extend_from_slice(&bytes[..more]);
+                Ok(more)
+            }
+            Err(error) => waited(error.kind()),
+        }
+    }
+
+    /// Takes the first frame off the bytes that came.
+    #[total]
+    fn skip(&mut self) {
+        if let Header::Good { size, .. } = header(&self.rest) {
+            if size <= self.rest.len() {
+                self.rest = self.rest[size..].to_vec();
+            }
+        }
+    }
+
+    /// Closes the connection, and gives the error back.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn fail(&mut self, error: Error) -> Error {
+        self.close();
+        error
+    }
+}
+
+/// What an error of one read or write means: nothing moved yet, or the end.
+#[total]
+fn waited(kind: ErrorKind) -> Result<usize, Error>
+    ensures { (more : ℕ) → result ≡ Ok more → more ≡ 0 }
+{
+    match kind {
+        ErrorKind::Interrupted => Ok(0),
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => Err(Error::Timeout),
+        _ => Err(Error::Lost),
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn open(address: &SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(address, timeout)?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}

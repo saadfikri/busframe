@@ -1,0 +1,10 @@
+{
+  "name": "reading",
+  "version": "0.1.0",
+  "crates": {
+    "reading": {"path": ".", "deps": ["std", "busframe", "busframe_client"]}
+  },
+  "packages": {
+    "busframe": {"version": "0.1.0", "path": "../.."}
+  }
+}

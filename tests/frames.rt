@@ -1,0 +1,121 @@
+use busframe::{header, read_request, there_and_back, encode_request, Frame, Header};
+
+fn is_read(frame: Frame, t: u16, u: u8, f: u8, s: u16, n: u16) -> bool {
+    match frame {
+        Frame::Read {
+            transaction,
+            unit,
+            function,
+            start,
+            count,
+            ..
+        } => { transaction == t && unit == u && function == f && start == s && count == n },
+        _ => false,
+    }
+}
+
+fn is_bad(frame: Frame) -> bool {
+    match frame {
+        Frame::Bad => true,
+        _ => false,
+    }
+}
+
+fn is_other(frame: Frame) -> bool {
+    match frame {
+        Frame::Other => true,
+        _ => false,
+    }
+}
+
+/// A request with any function and count: `encode_request` writes only those that the protocol has.
+fn request(function: u8, count: u16) -> Vec<u8> {
+    vec![0, 7, 0, 0, 0, 6, 1, function, 0, 0, (count / 256) as u8, (count % 256) as u8]
+}
+
+fn is_more(frame: Frame) -> bool {
+    match frame {
+        Frame::More => true,
+        _ => false,
+    }
+}
+
+/// The example of the TCP/IP guide, section 4.4.1.2.
+#[test]
+fn guide_example() {
+    let bytes = encode_request(0x1501, 0xff, 3, 4, 1);
+    assert_eq!(bytes, vec![0x15, 0x01, 0, 0, 0, 6, 0xff, 3, 0, 4, 0, 1]);
+    assert!(is_read(read_request(&bytes), 0x1501, 0xff, 3, 4, 1));
+}
+
+/// The requests of sections 6.1 to 6.4 of the protocol, behind a header.
+#[test]
+fn protocol_examples() {
+    assert_eq!(encode_request(1, 1, 1, 0x13, 0x13), vec![0, 1, 0, 0, 0, 6, 1, 1, 0, 0x13, 0, 0x13]);
+    assert_eq!(encode_request(1, 1, 2, 0xc4, 0x16), vec![0, 1, 0, 0, 0, 6, 1, 2, 0, 0xc4, 0, 0x16]);
+    assert_eq!(encode_request(1, 1, 3, 0x6b, 3), vec![0, 1, 0, 0, 0, 6, 1, 3, 0, 0x6b, 0, 3]);
+    assert_eq!(encode_request(1, 1, 4, 8, 1), vec![0, 1, 0, 0, 0, 6, 1, 4, 0, 8, 0, 1]);
+}
+
+#[test]
+fn quantities() {
+    for (function, most) in [(1u8, 2000u16), (2, 2000), (3, 125), (4, 125)] {
+        assert!(is_read(there_and_back(7, 1, function, 65535, most), 7, 1, function, 65535, most));
+        assert!(is_other(read_request(&request(function, most + 1))));
+        assert!(is_other(read_request(&request(function, 0))));
+    }
+    for function in 0..=255u8 {
+        assert_eq!(is_other(read_request(&request(function, 1))), function < 1 || function > 4);
+    }
+}
+
+#[test]
+fn cut_after_each_byte() {
+    let bytes = encode_request(7, 1, 3, 4, 1);
+    for cut in 0..bytes.len() {
+        assert!(is_more(read_request(&bytes[..cut])));
+    }
+}
+
+#[test]
+fn every_length() {
+    let mut bytes = vec![0u8; 300];
+    for n in 0..65536usize {
+        bytes[4] = (n / 256) as u8;
+        bytes[5] = (n % 256) as u8;
+        let good = match header(&bytes) {
+            Header::Good { size, .. } => size == n + 6,
+            Header::Bad => false,
+            Header::More => panic!("the header is there"),
+        };
+        assert_eq!(good, n >= 2 && n <= 254);
+    }
+}
+
+#[test]
+fn another_protocol() {
+    let mut bytes = encode_request(7, 1, 3, 4, 1);
+    bytes[3] = 1;
+    for cut in 0..bytes.len() {
+        assert_eq!(is_bad(read_request(&bytes[..cut])), cut >= 7);
+    }
+    assert!(is_bad(read_request(&bytes)));
+}
+
+/// 7 bytes are a header, before anything of the message is there.
+#[test]
+fn seven_bytes_are_a_header() {
+    match header(&[0x15, 0x01, 0, 0, 0, 6, 0xff]) {
+        Header::Good {
+            transaction,
+            size,
+            unit,
+            ..
+        } => assert!(transaction == 0x1501 && size == 12 && unit == 0xff),
+        Header::More | Header::Bad => panic!("this is a header"),
+    }
+    match header(&[0x15, 0x01, 0, 1, 0, 6, 0xff]) {
+        Header::Bad => (),
+        Header::More | Header::Good { .. } => panic!("the protocol is 1"),
+    }
+}

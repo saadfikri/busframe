@@ -1,0 +1,269 @@
+use busframe::{
+    addresses_exist, bits_and_back, exception_and_back, read_answer, registers_and_back,
+    encode_bits, encode_exception, encode_registers, Answer,
+};
+
+fn is_bits(answer: Answer, want: &[bool]) -> bool {
+    match answer {
+        Answer::Bits { values, .. } => values.as_slice() == want,
+        _ => false,
+    }
+}
+
+fn is_registers(answer: Answer, want: &[u16]) -> bool {
+    match answer {
+        Answer::Registers { values, .. } => values.as_slice() == want,
+        _ => false,
+    }
+}
+
+fn is_exception(answer: Answer, want: u8) -> bool {
+    match answer {
+        Answer::Exception { code, .. } => code == want,
+        _ => false,
+    }
+}
+
+fn is_other(answer: Answer) -> bool {
+    match answer {
+        Answer::Other => true,
+        _ => false,
+    }
+}
+
+fn is_wrong(answer: Answer) -> bool {
+    match answer {
+        Answer::Wrong => true,
+        _ => false,
+    }
+}
+
+fn is_bad(answer: Answer) -> bool {
+    match answer {
+        Answer::Bad => true,
+        _ => false,
+    }
+}
+
+fn is_more(answer: Answer) -> bool {
+    match answer {
+        Answer::More => true,
+        _ => false,
+    }
+}
+
+/// The values of a text of 0 and 1.
+fn of(text: &str) -> Vec<bool> {
+    text.bytes().map(|b| b == b'1').collect()
+}
+
+/// Section 6.1: coils 20 to 38 are CD 6B 05, so 27 to 20 are 1100 1101, 35 to 28 are 0110 1011, and 38 to 36 are 101.
+const COILS: [u8; 12] = [0, 1, 0, 0, 0, 6, 1, 1, 3, 0xcd, 0x6b, 0x05];
+
+/// Section 6.3: registers 108 to 110 are 555, 0 and 100.
+const REGISTERS: [u8; 15] = [0, 1, 0, 0, 0, 9, 1, 3, 6, 0x02, 0x2b, 0, 0, 0, 0x64];
+
+#[test]
+fn section_6_1_coils() {
+    let want = of("1011001111010110101");
+    assert!(is_bits(read_answer(1, 1, 1, 19, &COILS), &want));
+    assert_eq!(encode_bits(1, 1, 1, &want), COILS.to_vec());
+}
+
+/// Section 6.2: inputs 197 to 218 are AC DB 35.
+#[test]
+fn section_6_2_inputs() {
+    let bytes = [0u8, 1, 0, 0, 0, 6, 1, 2, 3, 0xac, 0xdb, 0x35];
+    let want = of("0011010111011011101011");
+    assert!(is_bits(read_answer(1, 1, 2, 22, &bytes), &want));
+    assert_eq!(encode_bits(1, 1, 2, &want), bytes.to_vec());
+}
+
+#[test]
+fn section_6_3_holding_registers() {
+    assert!(is_registers(read_answer(1, 1, 3, 3, &REGISTERS), &[555, 0, 100]));
+    assert_eq!(encode_registers(1, 1, 3, &[555, 0, 100]), REGISTERS.to_vec());
+}
+
+/// Section 6.4: register 9 is 10.
+#[test]
+fn section_6_4_input_register() {
+    let bytes = [0u8, 1, 0, 0, 0, 5, 1, 4, 2, 0, 10];
+    assert!(is_registers(read_answer(1, 1, 4, 1, &bytes), &[10]));
+    assert_eq!(encode_registers(1, 1, 4, &[10]), bytes.to_vec());
+}
+
+/// Section 7: function 1 at an address that the device does not have is answered 81 02.
+#[test]
+fn section_7_exception() {
+    let bytes = [0u8, 1, 0, 0, 0, 3, 1, 0x81, 2];
+    assert!(is_exception(read_answer(1, 1, 1, 1, &bytes), 2));
+    assert_eq!(encode_exception(1, 1, 1, 2), bytes.to_vec());
+}
+
+#[test]
+fn every_exception_code_is_kept() {
+    for code in 0..=255u8 {
+        assert!(is_exception(exception_and_back(9, 7, 4, 125, code), code));
+    }
+}
+
+#[test]
+fn an_exception_to_another_function() {
+    for function in 0..=255u8 {
+        let bytes = [0u8, 1, 0, 0, 0, 3, 1, function, 2];
+        assert_eq!(is_exception(read_answer(1, 1, 3, 1, &bytes), 2), function == 0x83);
+    }
+}
+
+/// Some libraries take this one. The length says 2, and the exception needs 3.
+#[test]
+fn an_exception_one_byte_short() {
+    assert!(is_wrong(read_answer(1, 1, 3, 1, &[0, 1, 0, 0, 0, 2, 1, 0x83, 2])));
+}
+
+#[test]
+fn an_answer_to_an_older_request() {
+    for transaction in 0..=65535u16 {
+        assert_eq!(is_other(read_answer(transaction, 1, 3, 3, &REGISTERS)), transaction != 1);
+    }
+}
+
+#[test]
+fn an_answer_from_another_unit() {
+    for unit in 0..=255u8 {
+        assert_eq!(is_wrong(read_answer(1, unit, 3, 3, &REGISTERS)), unit != 1);
+    }
+}
+
+/// Functions 3 and 4 have the same answer but for the function.
+#[test]
+fn an_answer_to_another_function() {
+    for function in 1..=4u8 {
+        assert_eq!(is_wrong(read_answer(1, 1, function, 3, &REGISTERS)), function != 3);
+    }
+}
+
+#[test]
+fn registers_for_another_count() {
+    for count in 1..=125u16 {
+        assert_eq!(is_wrong(read_answer(1, 1, 3, count, &REGISTERS)), count != 3);
+    }
+}
+
+/// An answer about bits doesn't say how many: 3 bytes answer a request for 17 to 24 of them.
+#[test]
+fn bits_for_another_count() {
+    for count in 1..=2000u16 {
+        assert_eq!(is_wrong(read_answer(1, 1, 1, count, &COILS)), count < 17 || count > 24);
+    }
+}
+
+/// CVE-2026-29972: a client that believed the byte count of the answer.
+#[test]
+fn a_byte_count_that_lies() {
+    for lie in 0..=255u8 {
+        let mut bytes = REGISTERS;
+        bytes[8] = lie;
+        assert_eq!(is_wrong(read_answer(1, 1, 3, 3, &bytes)), lie != 6);
+    }
+}
+
+#[test]
+fn a_length_that_lies() {
+    let mut bytes = REGISTERS.to_vec();
+    bytes.resize(300, 0);
+    for lie in 0..=65535u16 {
+        bytes[4] = (lie / 256) as u8;
+        bytes[5] = (lie % 256) as u8;
+        let answer = read_answer(1, 1, 3, 3, &bytes);
+        if lie < 2 || lie > 254 {
+            assert!(is_bad(answer));
+        } else {
+            assert_eq!(is_registers(answer, &[555, 0, 100]), lie == 9);
+        }
+    }
+}
+
+#[test]
+fn another_protocol() {
+    let mut bytes = REGISTERS;
+    bytes[2] = 1;
+    assert!(is_bad(read_answer(1, 1, 3, 3, &bytes)));
+}
+
+#[test]
+fn cut_after_each_byte() {
+    for cut in 0..REGISTERS.len() {
+        assert!(is_more(read_answer(1, 1, 3, 3, &REGISTERS[..cut])));
+    }
+}
+
+/// A header that is refused is refused at once: nobody waits for the rest of what isn't Modbus.
+#[test]
+fn a_bad_header_is_not_waited_for() {
+    let mut bytes = REGISTERS;
+    bytes[3] = 1;
+    for cut in 0..REGISTERS.len() {
+        assert_eq!(is_bad(read_answer(1, 1, 3, 3, &bytes[..cut])), cut >= 7);
+    }
+}
+
+/// A client drops an answer with another transaction and waits. It must not wait for more after a wrong answer to this one.
+#[test]
+fn another_transaction_and_another_unit() {
+    assert!(is_other(read_answer(2, 2, 3, 3, &REGISTERS)));
+    assert!(is_wrong(read_answer(1, 2, 3, 3, &REGISTERS)));
+}
+
+/// What comes after the frame belongs to the next one.
+#[test]
+fn bytes_after_the_frame() {
+    let mut bytes = REGISTERS.to_vec();
+    bytes.extend_from_slice(&COILS);
+    assert!(is_registers(read_answer(1, 1, 3, 3, &bytes), &[555, 0, 100]));
+}
+
+/// 19 coils leave 5 bits of the last byte. They should be 0. If they aren't, the 19 values are the same.
+#[test]
+fn bits_after_the_last_value() {
+    let mut bytes = COILS;
+    bytes[11] = 0xfd;
+    assert!(is_bits(read_answer(1, 1, 1, 19, &bytes), &of("1011001111010110101")));
+}
+
+#[test]
+fn every_count_of_bits() {
+    let mut values = Vec::new();
+    for count in 1..=2000usize {
+        values.push(count % 3 == 0 || count % 7 == 0);
+        assert!(is_bits(bits_and_back(5, 6, 1 + (count % 2) as u8, &values), &values));
+    }
+}
+
+#[test]
+fn every_count_of_registers() {
+    let mut values = Vec::new();
+    for count in 1..=125usize {
+        values.push((count * 40503 % 65536) as u16);
+        assert!(is_registers(registers_and_back(5, 6, 3 + (count % 2) as u8, &values), &values));
+    }
+}
+
+/// The largest frames: 250 bytes of data, and a length of 253.
+#[test]
+fn the_largest_answers() {
+    assert_eq!(encode_bits(1, 1, 1, &vec![true; 2000]).len(), 259);
+    let bytes = encode_registers(1, 1, 3, &vec![65535; 125]);
+    assert_eq!(bytes.len(), 259);
+    assert_eq!(bytes[5], 253);
+}
+
+#[test]
+fn the_last_address() {
+    assert!(addresses_exist(65535, 1));
+    assert!(!addresses_exist(65535, 2));
+    assert!(addresses_exist(65411, 125));
+    assert!(!addresses_exist(65412, 125));
+    assert!(!addresses_exist(65535, 65535));
+}

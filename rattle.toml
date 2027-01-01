@@ -1,0 +1,3 @@
+[package]
+license = "Apache-2.0"
+description = "Modbus TCP frames, proved, and a small client"

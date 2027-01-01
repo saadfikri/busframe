@@ -1,0 +1,10 @@
+{
+  "name": "compare",
+  "version": "0.1.0",
+  "crates": {
+    "compare": {"path": ".", "deps": ["std", "busframe"]}
+  },
+  "packages": {
+    "busframe": {"version": "0.1.0", "path": "../.."}
+  }
+}

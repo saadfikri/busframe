@@ -1,0 +1,10 @@
+{
+  "name": "example",
+  "version": "0.1.0",
+  "crates": {
+    "example": {"path": ".", "deps": ["std", "busframe"]}
+  },
+  "packages": {
+    "busframe": {"version": "0.1.0", "path": "../.."}
+  }
+}

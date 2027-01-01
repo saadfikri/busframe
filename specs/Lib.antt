@@ -1,0 +1,123 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, Some, cond, eqb, false, ◌⊎◌
+from native.List use get_elem?, get_or, length
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub mod Writes
+
+-- The two bytes at `i`, high byte first, are the number `n`.
+abbrev pub Word : List ℕ → ℕ → ℕ → Type 0
+Word bytes i n = (a b : ℕ) → get_elem? bytes i ≡ Some a → get_elem? bytes (i + 1) ≡ Some b → n ≡ a * 256 + b
+
+-- Section 3.1.3 of the implementation guide: transaction, protocol 0, length (the unit and what follows), unit.
+abbrev pub IsHeader : List ℕ → ℕ → ℕ → ℕ → Type 0
+IsHeader bytes t n u =
+    (7 ≤ length bytes) × (8 ≤ n) × (n ≤ 260)
+    × Word bytes 0 t × Word bytes 2 0
+    × ((a b : ℕ) → get_elem? bytes 4 ≡ Some a → get_elem? bytes 5 ≡ Some b → n ≡ a * 256 + b + 6)
+    × (get_elem? bytes 6 ≡ Some u)
+
+abbrev pub Refused : List ℕ → Type 0
+Refused bytes =
+    (7 ≤ length bytes)
+    × ((p q a b : ℕ) → get_elem? bytes 2 ≡ Some p → get_elem? bytes 3 ≡ Some q
+        → get_elem? bytes 4 ≡ Some a → get_elem? bytes 5 ≡ Some b
+        → (0 < p * 256 + q) ⊎ ((a * 256 + b < 2) ⊎ (254 < a * 256 + b)))
+
+-- What one request may ask for: 1 to 2000 bits (functions 1 and 2), or 1 to 125 registers (functions 3 and 4).
+abbrev pub Allowed : ℕ → ℕ → Type 0
+Allowed f n = (1 ≤ f) × (f ≤ 4) × (1 ≤ n) × (n ≤ 2000) × ((2 < f) → n ≤ 125)
+
+abbrev pub NotAllowed : ℕ → ℕ → Type 0
+NotAllowed f n = (f < 1) ⊎ ((4 < f) ⊎ ((n < 1) ⊎ ((2000 < n) ⊎ ((2 < f) × (125 < n)))))
+
+-- A whole request to read 1 to 2000 bits, or 1 to 125 registers.
+abbrev pub IsRead : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+IsRead bytes t u f s n =
+    IsHeader bytes t 12 u × (12 ≤ length bytes)
+    × (get_elem? bytes 7 ≡ Some f) × Word bytes 8 s × Word bytes 10 n × Allowed f n
+
+-- All of a frame that its header allows.
+abbrev pub Whole : List ℕ → Type 0
+Whole bytes =
+    (8 ≤ length bytes) × Word bytes 2 0
+    × ((a b : ℕ) → get_elem? bytes 4 ≡ Some a → get_elem? bytes 5 ≡ Some b
+        → (2 ≤ a * 256 + b) × (a * 256 + b ≤ 254) × (a * 256 + b + 6 ≤ length bytes))
+
+-- A whole frame that is no such request.
+abbrev pub NotRead : List ℕ → Type 0
+NotRead bytes =
+    Whole bytes
+    × ((a b f c d : ℕ) → get_elem? bytes 4 ≡ Some a → get_elem? bytes 5 ≡ Some b → get_elem? bytes 7 ≡ Some f
+        → get_elem? bytes 10 ≡ Some c → get_elem? bytes 11 ≡ Some d → a * 256 + b ≡ 6
+        → NotAllowed f (c * 256 + d))
+
+-- Fewer bytes than a header, or fewer than a header that a frame may have says.
+abbrev pub Unfinished : List ℕ → Type 0
+Unfinished bytes =
+    (length bytes < 7)
+    ⊎ (Word bytes 2 0
+        × ((a b : ℕ) → get_elem? bytes 4 ≡ Some a → get_elem? bytes 5 ≡ Some b
+            → (2 ≤ a * 256 + b) × (a * 256 + b ≤ 254) × (length bytes < a * 256 + b + 6)))
+
+abbrev pub encoded : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+encoded t u f s n = [ t / 256, t % 256, 0, 0, 0, 6, u, f, s / 256, s % 256, n / 256, n % 256 ]
+
+-- A whole frame with the request's transaction and unit, whose size is `size`.
+abbrev pub Replies : List ℕ → ℕ → ℕ → ℕ → Type 0
+Replies bytes t u size = IsHeader bytes t size u × (size ≤ length bytes)
+
+-- The data starts at byte `at`. Value `i` is bit `i % 8` of data byte `i / 8`, where bit 0 is the lowest. The bits after the last value are not read.
+abbrev pub AreBits : List ℕ → ℕ → ℕ → List Bool → Type 0
+AreBits bytes at n v =
+    (length v ≡ n)
+    × ((i b : ℕ) → i < n → get_elem? bytes (at + i / 8) ≡ Some b → get_elem? v i ≡ Some (eqb (b / 2 ^ (i % 8) % 2) 1))
+
+-- Value `i` is data bytes `2 * i` and `2 * i + 1`, high byte first.
+abbrev pub AreRegisters : List ℕ → ℕ → ℕ → List ℕ → Type 0
+AreRegisters bytes at n v =
+    (length v ≡ n)
+    × ((i a b : ℕ) → i < n → get_elem? bytes (at + 2 * i) ≡ Some a → get_elem? bytes (at + 2 * i + 1) ≡ Some b
+        → get_elem? v i ≡ Some (a * 256 + b))
+
+-- An answer with data repeats the request's transaction, unit and function, and holds as many bytes as its count needs.
+-- It has no address in it: these say nothing of which coils or registers the device read.
+abbrev pub IsBits : List ℕ → ℕ → ℕ → ℕ → ℕ → List Bool → Type 0
+IsBits bytes t u f n v =
+    Replies bytes t u (9 + (n + 7) / 8) × Allowed f n × (f ≤ 2)
+    × (get_elem? bytes 7 ≡ Some f) × (get_elem? bytes 8 ≡ Some ((n + 7) / 8)) × AreBits bytes 9 n v
+
+abbrev pub IsRegisters : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Type 0
+IsRegisters bytes t u f n v =
+    Replies bytes t u (9 + 2 * n) × Allowed f n × (3 ≤ f)
+    × (get_elem? bytes 7 ≡ Some f) × (get_elem? bytes 8 ≡ Some (2 * n)) × AreRegisters bytes 9 n v
+
+-- Section 7: the function plus 128, and a code.
+abbrev pub IsException : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+IsException bytes t u f n c =
+    Replies bytes t u 9 × Allowed f n × (get_elem? bytes 7 ≡ Some (f + 128)) × (get_elem? bytes 8 ≡ Some c)
+
+-- The first two bytes are another number.
+abbrev pub OtherTransaction : List ℕ → ℕ → Type 0
+OtherTransaction bytes t = (a b : ℕ) → get_elem? bytes 0 ≡ Some a → get_elem? bytes 1 ≡ Some b → ¬ (t ≡ a * 256 + b)
+
+-- A whole frame that is none of the three.
+abbrev pub NotAnswer : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+NotAnswer bytes t u f n =
+    Whole bytes
+    × ((v : List Bool) → ¬ IsBits bytes t u f n v)
+    × ((v : List ℕ) → ¬ IsRegisters bytes t u f n v)
+    × ((c : ℕ) → ¬ IsException bytes t u f n c)
+
+abbrev pub bit : List Bool → ℕ → ℕ
+bit v i = cond (get_or v i false) 1 0
+
+-- The bits of the last byte that belong to no value are 0.
+abbrev pub ZerosAfter : List ℕ → ℕ → ℕ → Type 0
+ZerosAfter bytes at n = (i b : ℕ) → n ≤ i → get_elem? bytes (at + i / 8) ≡ Some b → b / 2 ^ (i % 8) % 2 ≡ 0
+
+-- Only the proofs of the writers use this: the bytes of registers.
+abbrev pub words : List ℕ → List ℕ
+words [] = []
+words (v ∷ rest) = v / 256 ∷ v % 256 ∷ words rest

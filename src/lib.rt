@@ -1,0 +1,430 @@
+//! Modbus TCP frames: the 7-byte header, and the requests and answers to read coils, inputs and registers (functions 1 to
+//! 4). The module `writes` has the functions that change the device. From the MODBUS Application Protocol V1.1b3, sections
+//! 6.1 to 6.4 and 7, and the Messaging on TCP/IP guide V1.0b, 3.1.3. It has no I/O.
+//!
+//! Proved: a value comes from the bytes of a frame that has the request's transaction, unit, function and size. `specs/`
+//! says what each frame is, and the proof is about that text. Not proved, because no frame shows it: who sent it, when, and
+//! from which address. Modbus TCP has no password and no signature. And an answer has no address in it: a device that reads
+//! the wrong registers, and copies the rest, gives an answer that nothing here can tell from a right one.
+//!
+//! The proof is about this crate, and not about the program that calls it. A function with a `requires` counts on its
+//! caller. A program that is proved has to show it. In one that isn't, the `assert!` at the start of the function stops the
+//! program. Another crate can't write a value such as `Answer::Bits`, though it can change one that it holds.
+
+pub mod writes;
+
+ghost { from native.List use length, take };
+ghost { from Rattle.busframe.types use Answer, Frame, Header };
+
+/// What the start of the bytes is.
+#[derive(Clone, Copy)]
+pub enum Header {
+    /// Fewer than 7 bytes.
+    More,
+    /// The protocol is not 0, or the length is below 2 or above 254.
+    Bad,
+    /// `size` is that of the whole frame, header included. It may be more than what is there.
+    #[non_exhaustive]
+    Good {
+        transaction: u16,
+        size: usize,
+        unit: u8,
+    },
+}
+
+/// What the start of the bytes is, for a server that waits for a request to read.
+#[derive(Clone, Copy)]
+pub enum Frame {
+    /// Not a whole frame yet. How long to wait for the rest is the caller's to say.
+    More,
+    /// A header that no frame may have. Nothing after it can be trusted: close the connection.
+    Bad,
+    /// A whole frame that is no such request. `header` gives its size. Byte 7 is its function. Below 128, a server owes it an
+    /// answer: `encode_exception` with code 1 if the server doesn't have the function, or 3 if its count is out of range.
+    /// No answer to 128 and above exists, and `encode_exception` stops there: close the connection.
+    Other,
+    /// Check the addresses against those that you have. The first one is counted from 0, as on the wire: register 1 of a
+    /// manual is often address 0.
+    #[non_exhaustive]
+    Read {
+        transaction: u16,
+        unit: u8,
+        function: u8,
+        start: u16,
+        count: u16,
+    },
+}
+
+/// What the start of the bytes is, for a client that waits for the answer to one request.
+#[derive(Drop)]
+pub enum Answer {
+    /// Not a whole frame yet. How long to wait for the rest is the caller's to say.
+    More,
+    /// A header that no frame may have. Nothing after it can be trusted: close the connection.
+    Bad,
+    /// A whole frame with another transaction, such as a late answer to an older request. `header` gives its size: skip it,
+    /// and wait.
+    Other,
+    /// A whole frame with this transaction that doesn't answer the request: another unit, function, byte count or size. Do
+    /// not wait for a better one. A device that isn't behind a gateway may answer with a unit of its own, and is refused here.
+    Wrong,
+    /// The coils or inputs, in the order of their addresses.
+    #[non_exhaustive]
+    Bits { values: Vec<bool> },
+    /// The registers, in the order of their addresses. The sign, the scale, and the order of two registers that make one
+    /// number are the device's, and in no frame.
+    #[non_exhaustive]
+    Registers { values: Vec<u16> },
+    /// An exception with this code. Any code is kept. Not each is a refusal by the device: 5 says that it took the request
+    /// and is still working, and 10 and 11 are for a gateway, 11 when the device behind it did not answer.
+    #[non_exhaustive]
+    Exception { code: u8 },
+}
+
+/// Reads the header.
+#[total]
+pub fn header(bytes: &[u8]) -> Header
+    ensures good { (transaction size unit : ℕ) → result ≡ Header.Good transaction size unit → specs.IsHeader bytes.now transaction size unit }
+    ensures bad { result ≡ Header.Bad → specs.Refused bytes.now }
+    ensures more { result ≡ Header.More → length bytes.now < 7 }
+{
+    if bytes.len() < 7 {
+        return Header::More;
+    }
+    let protocol = bytes[2] as usize * 256 + bytes[3] as usize;
+    let size = bytes[4] as usize * 256 + bytes[5] as usize;
+    if protocol != 0 || size < 2 || size > 254 {
+        return Header::Bad;
+    }
+    Header::Good {
+        transaction: bytes[0] as u16 * 256 + bytes[1] as u16,
+        size: size + 6,
+        unit: bytes[6],
+    }
+}
+
+/// Whether one request may ask for this many: 1 to 2000 bits (functions 1 and 2), or 1 to 125 registers (3 and 4). No
+/// other function is allowed.
+#[total]
+pub fn allowed(function: u8, count: u16) -> bool
+    ensures yes { result ≡ true → specs.Allowed function count }
+    ensures no { result ≡ false → specs.NotAllowed function count }
+{
+    function >= 1 && function <= 4 && count >= 1 && count <= 2000 && (function <= 2 || count <= 125)
+}
+
+/// Whether the last of `count` addresses from `start` is one that the protocol has. A client should not send a request
+/// without this. It says nothing of what a device has. A device has to answer such a request with exception 2, so `read_request` does not refuse it.
+#[total]
+pub fn addresses_exist(start: u16, count: u16) -> bool
+    ensures { result ≡ leb (start + count) 65536 }
+{
+    start as u32 + count as u32 <= 65536
+}
+
+/// Reads one request from the start of the bytes. The addresses may go past the last one: see `addresses_exist`.
+#[total]
+pub fn read_request(bytes: &[u8]) -> Frame
+    ensures good {
+        (transaction unit function start count : ℕ) → result ≡ Frame.Read transaction unit function start count
+            → specs.IsRead bytes.now transaction unit function start count
+    }
+    ensures bad { result ≡ Frame.Bad → specs.Refused bytes.now }
+    ensures other { result ≡ Frame.Other → specs.NotRead bytes.now }
+    ensures more { result ≡ Frame.More → specs.Unfinished bytes.now }
+{
+    match header(bytes) {
+        Header::More => Frame::More,
+        Header::Bad => Frame::Bad,
+        Header::Good {
+            transaction,
+            size,
+            unit,
+        } => {
+            if bytes.len() < size {
+                return Frame::More;
+            }
+            if size != 12 {
+                return Frame::Other;
+            }
+            let function = bytes[7];
+            let start = bytes[8] as u16 * 256 + bytes[9] as u16;
+            let count = bytes[10] as u16 * 256 + bytes[11] as u16;
+            if !allowed(function, count) {
+                return Frame::Other;
+            }
+            Frame::Read {
+                transaction,
+                unit,
+                function,
+                start,
+                count,
+            }
+        }
+    }
+}
+
+/// Writes one request to read, and no other: for a function that changes the device, see `writes`. The first address is
+/// counted from 0, as on the wire: register 1 of a manual is often address 0.
+///
+/// Give each request on a connection a transaction that no request still without an answer has, one that timed out
+/// included. With a transaction used twice, a late answer to the first request is taken for the answer to the second, and
+/// no frame shows it.
+#[total]
+pub fn encode_request(transaction: u16, unit: u8, function: u8, start: u16, count: u16) -> Vec<u8>
+    requires { specs.Allowed function count }
+    ensures { result ≡ specs.encoded transaction unit function start count }
+{
+    assert!(allowed(function, count));
+    encoded(transaction, unit, function, start, count)
+}
+
+/// A request of functions 1 to 6, or an echo.
+#[total]
+fn encoded(transaction: u16, unit: u8, function: u8, start: u16, number: u16) -> Vec<u8>
+    ensures { result ≡ specs.encoded transaction unit function start number }
+{
+    vec![
+        (transaction / 256) as u8, (transaction % 256) as u8, 0, 0, 0, 6, unit,
+        function, (start / 256) as u8, (start % 256) as u8, (number / 256) as u8, (number % 256) as u8,
+    ]
+}
+
+/// Reading what was written gives the same request.
+#[total]
+pub fn there_and_back(transaction: u16, unit: u8, function: u8, start: u16, count: u16) -> Frame
+    requires { specs.Allowed function count }
+    ensures { result ≡ Frame.Read transaction unit function start count }
+{
+    let bytes = encode_request(transaction, unit, function, start, count);
+    read_request(&bytes)
+}
+
+/// The bits that start at byte `at`, the lowest bit of each byte first.
+#[total]
+fn bits(bytes: &[u8], at: usize, count: u16) -> Vec<bool>
+    requires { at + (count + 7) / 8 ≤ length bytes.now }
+    ensures { specs.AreBits bytes.now at count result }
+{
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < count as usize {
+        values.push((bytes[at + i / 8] >> (i % 8)) % 2 == 1);
+        i += 1;
+    }
+    values
+}
+
+/// The registers that start at byte `at`, the high byte of each first.
+#[total]
+fn registers(bytes: &[u8], at: usize, count: u16) -> Vec<u16>
+    requires { at + 2 * count ≤ length bytes.now }
+    ensures { specs.AreRegisters bytes.now at count result }
+{
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < count as usize {
+        values.push(bytes[at + 2 * i] as u16 * 256 + bytes[at + 2 * i + 1] as u16);
+        i += 1;
+    }
+    values
+}
+
+/// Reads the answer to one request from the start of the bytes. The request is what the caller sent: its transaction,
+/// unit, function and count. Its first address is not asked for, since no answer holds one.
+///
+/// The bits after the last one of a byte are not looked at. The protocol wants them 0, but no value depends on them, and
+/// refusing them would lose the values of a device that leaves them. The bytes after the frame are not looked at either.
+/// It makes room for values only once the whole frame is there and has the size that the request needs, at most 2000 (this
+/// is not part of what is proved).
+///
+/// The answer is the newest only if no older request had the same transaction: see `encode_request`.
+#[total]
+pub fn read_answer(transaction: u16, unit: u8, function: u8, count: u16, bytes: &[u8]) -> Answer
+    requires { specs.Allowed function count }
+    ensures bits {
+        (values : List Bool) → result ≡ Answer.Bits values → specs.IsBits bytes.now transaction unit function count values
+    }
+    ensures registers {
+        (values : List ℕ) → result ≡ Answer.Registers values
+            → specs.IsRegisters bytes.now transaction unit function count values
+    }
+    ensures exception {
+        (code : ℕ) → result ≡ Answer.Exception code → specs.IsException bytes.now transaction unit function count code
+    }
+    ensures other { result ≡ Answer.Other → specs.Whole bytes.now × specs.OtherTransaction bytes.now transaction }
+    ensures wrong {
+        result ≡ Answer.Wrong → specs.NotAnswer bytes.now transaction unit function count × specs.Word bytes.now 0 transaction
+    }
+    ensures bad { result ≡ Answer.Bad → specs.Refused bytes.now }
+    ensures more { result ≡ Answer.More → specs.Unfinished bytes.now }
+{
+    assert!(allowed(function, count));
+    match header(bytes) {
+        Header::More => Answer::More,
+        Header::Bad => Answer::Bad,
+        Header::Good {
+            transaction: t,
+            size,
+            unit: u,
+        } => {
+            if bytes.len() < size {
+                return Answer::More;
+            }
+            if t != transaction {
+                return Answer::Other;
+            }
+            if u != unit {
+                return Answer::Wrong;
+            }
+            if bytes[7] == function + 128 && size == 9 {
+                return Answer::Exception { code: bytes[8] };
+            }
+            let data = if function <= 2 {
+                (count as usize + 7) / 8
+            } else {
+                2 * count as usize
+            };
+            if bytes[7] != function || size != 9 + data || bytes[8] as usize != data {
+                return Answer::Wrong;
+            }
+            if function <= 2 {
+                Answer::Bits {
+                    values: bits(bytes, 9, count),
+                }
+            } else {
+                Answer::Registers {
+                    values: registers(bytes, 9, count),
+                }
+            }
+        }
+    }
+}
+
+/// Bit `i` as a number, and 0 after the last one.
+#[total]
+fn bit(values: &[bool], i: usize) -> u8
+    ensures { result ≡ specs.bit values.now i }
+{
+    if i < values.len() && values[i] { 1 } else { 0 }
+}
+
+/// Eight bits as a byte, the first one lowest.
+#[total]
+fn byte(values: &[bool], start: usize) -> u8
+    requires { start ≤ 2000 }
+    ensures { (k : ℕ) → k < 8 → result / 2 ^ k % 2 ≡ specs.bit values.now (start + k) }
+{
+    bit(values, start)
+        + 2 * bit(values, start + 1)
+        + 4 * bit(values, start + 2)
+        + 8 * bit(values, start + 3)
+        + 16 * bit(values, start + 4)
+        + 32 * bit(values, start + 5)
+        + 64 * bit(values, start + 6)
+        + 128 * bit(values, start + 7)
+}
+
+/// Puts the values after the bytes, eight in a byte. The bits after the last value are 0.
+#[total]
+fn with_bits(front: Vec<u8>, values: &[bool]) -> Vec<u8>
+    requires { length values.now ≤ 2000 }
+    ensures start { take (length front) result ≡ front }
+    ensures size { length result ≡ length front + (length values.now + 7) / 8 }
+    ensures bits { specs.AreBits result (length front) (length values.now) values.now }
+    ensures zeros { specs.ZerosAfter result (length front) (length values.now) }
+{
+    let size = (values.len() + 7) / 8;
+    let mut bytes = front;
+    let mut i = 0;
+    while i < size {
+        bytes.push(byte(values, 8 * i));
+        i += 1;
+    }
+    bytes
+}
+
+/// Puts the values after the bytes, the high byte of each first.
+#[total]
+fn with_registers(front: Vec<u8>, values: &[u16]) -> Vec<u8>
+    ensures start { take (length front) result ≡ front }
+    ensures size { length result ≡ length front + 2 * length values.now }
+    ensures registers { specs.AreRegisters result (length front) (length values.now) values.now }
+{
+    let mut bytes = front;
+    for &value in values {
+        bytes.push((value / 256) as u8);
+        bytes.push((value % 256) as u8);
+    }
+    bytes
+}
+
+/// Writes the answer to a request to read bits. The bits after the last value are 0, as section 6.1 asks.
+#[total]
+pub fn encode_bits(transaction: u16, unit: u8, function: u8, values: &[bool]) -> Vec<u8>
+    requires { specs.Allowed function (length values.now) × (function ≤ 2) }
+    ensures answer { specs.IsBits result transaction unit function (length values.now) values.now }
+    ensures zeros { specs.ZerosAfter result 9 (length values.now) }
+    ensures size { length result ≡ 9 + (length values.now + 7) / 8 }
+{
+    assert!(function >= 1 && function <= 2 && values.len() >= 1 && values.len() <= 2000);
+    let size = ((values.len() + 7) / 8) as u8;
+    let front =
+        vec![(transaction / 256) as u8, (transaction % 256) as u8, 0, 0, 0, size + 3, unit, function, size];
+    with_bits(front, values)
+}
+
+/// Writes the answer to a request to read registers.
+#[total]
+pub fn encode_registers(transaction: u16, unit: u8, function: u8, values: &[u16]) -> Vec<u8>
+    requires { specs.Allowed function (length values.now) × (3 ≤ function) }
+    ensures answer { specs.IsRegisters result transaction unit function (length values.now) values.now }
+    ensures size { length result ≡ 9 + 2 * length values.now }
+{
+    assert!(function >= 3 && function <= 4 && values.len() >= 1 && values.len() <= 125);
+    let size = (2 * values.len()) as u8;
+    let front =
+        vec![(transaction / 256) as u8, (transaction % 256) as u8, 0, 0, 0, size + 3, unit, function, size];
+    with_registers(front, values)
+}
+
+/// Writes the exception that answers a request, with this code. Section 7 has the codes, and any is written. No request may
+/// have a function of 128 or more, and none can be answered: close the connection.
+#[total]
+pub fn encode_exception(transaction: u16, unit: u8, function: u8, code: u8) -> Vec<u8>
+    requires { function < 128 }
+    ensures { result ≡ [ transaction / 256, transaction % 256, 0, 0, 0, 3, unit, function + 128, code ] }
+{
+    assert!(function < 128);
+    vec![(transaction / 256) as u8, (transaction % 256) as u8, 0, 0, 0, 3, unit, function + 128, code]
+}
+
+/// Reading the bits that were written gives the same bits.
+#[total]
+pub fn bits_and_back(transaction: u16, unit: u8, function: u8, values: &[bool]) -> Answer
+    requires { specs.Allowed function (length values.now) × (function ≤ 2) }
+    ensures { let values = values.now in result ≡ Answer.Bits values }
+{
+    let bytes = encode_bits(transaction, unit, function, values);
+    read_answer(transaction, unit, function, values.len() as u16, &bytes)
+}
+
+/// Reading the registers that were written gives the same registers.
+#[total]
+pub fn registers_and_back(transaction: u16, unit: u8, function: u8, values: &[u16]) -> Answer
+    requires { specs.Allowed function (length values.now) × (3 ≤ function) }
+    ensures { let values = values.now in result ≡ Answer.Registers values }
+{
+    let bytes = encode_registers(transaction, unit, function, values);
+    read_answer(transaction, unit, function, values.len() as u16, &bytes)
+}
+
+/// Reading the exception that was written gives the same code.
+#[total]
+pub fn exception_and_back(transaction: u16, unit: u8, function: u8, count: u16, code: u8) -> Answer
+    requires { specs.Allowed function count }
+    ensures { result ≡ Answer.Exception code }
+{
+    let bytes = encode_exception(transaction, unit, function, code);
+    read_answer(transaction, unit, function, count, &bytes)
+}

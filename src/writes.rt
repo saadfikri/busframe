@@ -1,0 +1,372 @@
+//! The functions that change the device: one coil (5), one register (6), several coils (15), several registers (16).
+//! From sections 6.5, 6.6, 6.11 and 6.12 of the protocol. `specs/Writes.antt` says what each frame is.
+//!
+//! A write moves something in the world, and an echo is only the device's word that it wrote. It repeats the address and,
+//! for one coil or one register, the value. For several, it repeats how many, and not the values. To know what the device
+//! holds, read it again. When no echo comes, the write may have been done: nothing here can tell.
+//!
+//! As for reads, give each request on a connection a transaction that no request still without an answer has. If a write is
+//! sent again with the same one, a late echo of the first is taken for that of the second. Unit 0 is for every device behind
+//! some gateways, and then no echo comes.
+
+use crate::{Header, bits, encoded, header, registers, with_bits, with_registers};
+
+ghost { from native.List use length };
+ghost { from Rattle.busframe.specs.Writes use IsEcho, IsRefusal, MayWrite, NotEcho, NotWrite };
+ghost { from Rattle.busframe.specs.Writes use IsSetCoil, IsSetCoils, IsSetRegister, IsSetRegisters };
+ghost { from Rattle.busframe.types use writes-Echo as Echo, writes-Write as Write };
+
+/// What the start of the bytes is, for a client that waits for the echo of one write.
+#[derive(Clone, Copy)]
+pub enum Echo {
+    /// Not a whole frame yet. How long to wait for the rest is the caller's to say.
+    More,
+    /// A header that no frame may have. Nothing after it can be trusted: close the connection.
+    Bad,
+    /// A whole frame with another transaction, such as a late echo of an older write. `header` gives its size: skip it, and
+    /// wait.
+    Other,
+    /// A whole frame with this transaction that isn't the echo of this write. The device may have written something else.
+    Wrong,
+    /// The device says that it wrote.
+    #[non_exhaustive]
+    Done,
+    /// An exception with this code. Any code is kept. It doesn't always mean that nothing was written: with 4 the device may
+    /// have failed after a part, 5 says that it took the request and is still working, and 10 and 11 are for a gateway, which
+    /// may not know what the device did.
+    #[non_exhaustive]
+    Exception { code: u8 },
+}
+
+/// What the start of the bytes is, for a server that waits for a request to write.
+#[derive(Drop)]
+pub enum Write {
+    /// Not a whole frame yet. How long to wait for the rest is the caller's to say.
+    More,
+    /// A header that no frame may have. Nothing after it can be trusted: close the connection.
+    Bad,
+    /// A whole frame that is no such request. `header` gives its size. Byte 7 is its function. Below 128, a server owes it an
+    /// answer: `encode_exception` with code 1 if the server doesn't have the function, or 3 if a number in it is out of range.
+    /// No answer to 128 and above exists, and `encode_exception` stops there: close the connection.
+    Other,
+    /// Function 5. This and the next three: check the addresses against those that you have. They are counted from 0.
+    #[non_exhaustive]
+    Coil {
+        transaction: u16,
+        unit: u8,
+        address: u16,
+        on: bool,
+    },
+    /// Function 6.
+    #[non_exhaustive]
+    Register {
+        transaction: u16,
+        unit: u8,
+        address: u16,
+        value: u16,
+    },
+    /// Function 15.
+    #[non_exhaustive]
+    Coils {
+        transaction: u16,
+        unit: u8,
+        start: u16,
+        values: Vec<bool>,
+    },
+    /// Function 16.
+    #[non_exhaustive]
+    Registers {
+        transaction: u16,
+        unit: u8,
+        start: u16,
+        values: Vec<u16>,
+    },
+}
+
+/// The number that stands for a coil in function 5: 0xFF00 for on, 0 for off.
+#[total]
+pub fn coil(on: bool) -> u16
+    ensures { result ≡ cond on 65280 0 }
+{
+    if on { 0xff00 } else { 0 }
+}
+
+/// Whether a write may have this number after its address: a coil for function 5, any value for function 6, and how many
+/// for functions 15 (at most 1968) and 16 (at most 123).
+#[total]
+pub fn may_write(function: u8, number: u16) -> bool
+    ensures yes { result ≡ true → MayWrite function number }
+    ensures no { result ≡ false → ¬ MayWrite function number }
+{
+    if function == 5 {
+        number == 0 || number == 0xff00
+    } else if function == 15 {
+        number >= 1 && number <= 1968
+    } else if function == 16 {
+        number >= 1 && number <= 123
+    } else {
+        function == 6
+    }
+}
+
+/// Writes the request to turn one coil on or off.
+#[total]
+pub fn set_coil(transaction: u16, unit: u8, address: u16, on: bool) -> Vec<u8>
+    ensures { result ≡ specs.encoded transaction unit 5 address (cond on 65280 0) }
+{
+    encoded(transaction, unit, 5, address, coil(on))
+}
+
+/// Writes the request to set one register.
+#[total]
+pub fn set_register(transaction: u16, unit: u8, address: u16, value: u16) -> Vec<u8>
+    ensures { result ≡ specs.encoded transaction unit 6 address value }
+{
+    encoded(transaction, unit, 6, address, value)
+}
+
+/// Writes the request to set several coils. Ask `addresses_exist` first: this writes the request also if the last address
+/// is past 65535.
+#[total]
+pub fn set_coils(transaction: u16, unit: u8, start: u16, values: &[bool]) -> Vec<u8>
+    requires { (1 ≤ length values.now) × (length values.now ≤ 1968) }
+    ensures request { IsSetCoils result transaction unit start values.now }
+    ensures zeros { specs.ZerosAfter result 13 (length values.now) }
+    ensures size { length result ≡ 13 + (length values.now + 7) / 8 }
+{
+    assert!(values.len() >= 1 && values.len() <= 1968);
+    let (count, size) = (values.len() as u16, ((values.len() + 7) / 8) as u8);
+    with_bits(front(transaction, unit, 15, start, count, size), values)
+}
+
+/// Writes the request to set several registers. Ask `addresses_exist` first, as for `set_coils`.
+#[total]
+pub fn set_registers(transaction: u16, unit: u8, start: u16, values: &[u16]) -> Vec<u8>
+    requires { (1 ≤ length values.now) × (length values.now ≤ 123) }
+    ensures request { IsSetRegisters result transaction unit start values.now }
+    ensures size { length result ≡ 13 + 2 * length values.now }
+{
+    assert!(values.len() >= 1 && values.len() <= 123);
+    let (count, size) = (values.len() as u16, (2 * values.len()) as u8);
+    with_registers(front(transaction, unit, 16, start, count, size), values)
+}
+
+/// What comes before the values in a request to set several.
+#[total]
+fn front(transaction: u16, unit: u8, function: u8, start: u16, count: u16, size: u8) -> Vec<u8>
+    requires { size ≤ 246 }
+    ensures {
+        result ≡ [ transaction / 256, transaction % 256, 0, 0, 0, size + 7, unit, function,
+            start / 256, start % 256, count / 256, count % 256, size ]
+    }
+{
+    vec![
+        (transaction / 256) as u8, (transaction % 256) as u8, 0, 0, 0, size + 7, unit, function,
+        (start / 256) as u8, (start % 256) as u8, (count / 256) as u8, (count % 256) as u8, size,
+    ]
+}
+
+/// Reads the echo of one write from the start of the bytes. The write is what the caller sent: its transaction, unit,
+/// function, first address, and the number after it (`coil` of what was asked, the value, or how many).
+#[total]
+pub fn read_echo(
+    transaction: u16,
+    unit: u8,
+    function: u8,
+    start: u16,
+    number: u16,
+    bytes: &[u8],
+) -> Echo
+    requires { MayWrite function number }
+    ensures done { result ≡ Echo.Done → IsEcho bytes.now transaction unit function start number }
+    ensures exception {
+        (code : ℕ) → result ≡ Echo.Exception code → IsRefusal bytes.now transaction unit function number code
+    }
+    ensures other { result ≡ Echo.Other → specs.Whole bytes.now × specs.OtherTransaction bytes.now transaction }
+    ensures wrong {
+        result ≡ Echo.Wrong → NotEcho bytes.now transaction unit function start number × specs.Word bytes.now 0 transaction
+    }
+    ensures bad { result ≡ Echo.Bad → specs.Refused bytes.now }
+    ensures more { result ≡ Echo.More → specs.Unfinished bytes.now }
+{
+    assert!(may_write(function, number));
+    match header(bytes) {
+        Header::More => Echo::More,
+        Header::Bad => Echo::Bad,
+        Header::Good {
+            transaction: t,
+            size,
+            unit: u,
+        } => {
+            if bytes.len() < size {
+                return Echo::More;
+            }
+            if t != transaction {
+                return Echo::Other;
+            }
+            if u != unit {
+                return Echo::Wrong;
+            }
+            if bytes[7] == function + 128 && size == 9 {
+                return Echo::Exception { code: bytes[8] };
+            }
+            if bytes[7] != function || size != 12 {
+                return Echo::Wrong;
+            }
+            let address = bytes[8] as u16 * 256 + bytes[9] as u16;
+            let repeated = bytes[10] as u16 * 256 + bytes[11] as u16;
+            if address != start || repeated != number {
+                return Echo::Wrong;
+            }
+            Echo::Done
+        }
+    }
+}
+
+/// Writes the echo of one write. For functions 5 and 6 it is the request itself.
+#[total]
+pub fn encode_echo(transaction: u16, unit: u8, function: u8, start: u16, number: u16) -> Vec<u8>
+    requires { MayWrite function number }
+    ensures { result ≡ specs.encoded transaction unit function start number }
+{
+    assert!(may_write(function, number));
+    encoded(transaction, unit, function, start, number)
+}
+
+/// Reads one request to write from the start of the bytes. The addresses may go past the last one: see
+/// `addresses_exist`. The bits after the last coil are not looked at.
+#[total]
+pub fn read_write(bytes: &[u8]) -> Write
+    ensures coil {
+        (transaction unit address : ℕ) (on : Bool) → result ≡ Write.Coil transaction unit address on
+            → IsSetCoil bytes.now transaction unit address on
+    }
+    ensures register {
+        (transaction unit address value : ℕ) → result ≡ Write.Register transaction unit address value
+            → IsSetRegister bytes.now transaction unit address value
+    }
+    ensures coils {
+        (transaction unit start : ℕ) (values : List Bool) → result ≡ Write.Coils transaction unit start values
+            → IsSetCoils bytes.now transaction unit start values
+    }
+    ensures registers {
+        (transaction unit start : ℕ) (values : List ℕ) → result ≡ Write.Registers transaction unit start values
+            → IsSetRegisters bytes.now transaction unit start values
+    }
+    ensures bad { result ≡ Write.Bad → specs.Refused bytes.now }
+    ensures other { result ≡ Write.Other → NotWrite bytes.now }
+    ensures more { result ≡ Write.More → specs.Unfinished bytes.now }
+{
+    match header(bytes) {
+        Header::More => Write::More,
+        Header::Bad => Write::Bad,
+        Header::Good {
+            transaction,
+            size,
+            unit,
+        } => {
+            if bytes.len() < size {
+                return Write::More;
+            }
+            if size < 12 {
+                return Write::Other;
+            }
+            let function = bytes[7];
+            let start = bytes[8] as u16 * 256 + bytes[9] as u16;
+            let number = bytes[10] as u16 * 256 + bytes[11] as u16;
+            if !may_write(function, number) {
+                return Write::Other;
+            }
+            if function <= 6 {
+                if size != 12 {
+                    return Write::Other;
+                }
+                if function == 5 {
+                    return Write::Coil {
+                        transaction,
+                        unit,
+                        address: start,
+                        on: number != 0,
+                    };
+                }
+                return Write::Register {
+                    transaction,
+                    unit,
+                    address: start,
+                    value: number,
+                };
+            }
+            let data = if function == 15 {
+                (number as usize + 7) / 8
+            } else {
+                2 * number as usize
+            };
+            if size != 13 + data || bytes[12] as usize != data {
+                return Write::Other;
+            }
+            if function == 15 {
+                Write::Coils {
+                    transaction,
+                    unit,
+                    start,
+                    values: bits(bytes, 13, number),
+                }
+            } else {
+                Write::Registers {
+                    transaction,
+                    unit,
+                    start,
+                    values: registers(bytes, 13, number),
+                }
+            }
+        }
+    }
+}
+
+/// Reading the request that was written gives the same coil.
+#[total]
+pub fn coil_and_back(transaction: u16, unit: u8, address: u16, on: bool) -> Write
+    ensures { result ≡ Write.Coil transaction unit address on }
+{
+    let bytes = set_coil(transaction, unit, address, on);
+    read_write(&bytes)
+}
+
+/// Reading the request that was written gives the same register.
+#[total]
+pub fn register_and_back(transaction: u16, unit: u8, address: u16, value: u16) -> Write
+    ensures { result ≡ Write.Register transaction unit address value }
+{
+    let bytes = set_register(transaction, unit, address, value);
+    read_write(&bytes)
+}
+
+/// Reading the request that was written gives the same coils.
+#[total]
+pub fn coils_and_back(transaction: u16, unit: u8, start: u16, values: &[bool]) -> Write
+    requires { (1 ≤ length values.now) × (length values.now ≤ 1968) }
+    ensures { let values = values.now in result ≡ Write.Coils transaction unit start values }
+{
+    let bytes = set_coils(transaction, unit, start, values);
+    read_write(&bytes)
+}
+
+/// Reading the request that was written gives the same registers.
+#[total]
+pub fn registers_and_back(transaction: u16, unit: u8, start: u16, values: &[u16]) -> Write
+    requires { (1 ≤ length values.now) × (length values.now ≤ 123) }
+    ensures { let values = values.now in result ≡ Write.Registers transaction unit start values }
+{
+    let bytes = set_registers(transaction, unit, start, values);
+    read_write(&bytes)
+}
+
+/// Reading the echo that was written ends the wait.
+#[total]
+pub fn echo_and_back(transaction: u16, unit: u8, function: u8, start: u16, number: u16) -> Echo
+    requires { MayWrite function number }
+    ensures { result ≡ Echo.Done }
+{
+    let bytes = encode_echo(transaction, unit, function, start, number);
+    read_echo(transaction, unit, function, start, number, &bytes)
+}

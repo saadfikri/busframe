@@ -1,0 +1,352 @@
+use busframe::writes::{
+    coil, coil_and_back, coils_and_back, echo_and_back, encode_echo, may_write, read_echo,
+    read_write, register_and_back, registers_and_back, set_coil, set_coils, set_register,
+    set_registers, Echo, Write,
+};
+use busframe::{encode_exception, read_request, Frame};
+
+/// One letter for each kind of echo, and the code of an exception.
+fn echo(answer: Echo) -> (char, u8) {
+    match answer {
+        Echo::More => ('m', 0),
+        Echo::Bad => ('b', 0),
+        Echo::Other => ('o', 0),
+        Echo::Wrong => ('w', 0),
+        Echo::Done { .. } => ('d', 0),
+        Echo::Exception { code, .. } => ('e', code),
+    }
+}
+
+fn is_coil(request: Write, want: (u16, u8, u16, bool)) -> bool {
+    match request {
+        Write::Coil {
+            transaction: t,
+            unit: u,
+            address: a,
+            on,
+            ..
+        } => (t, u, a, on) == want,
+        _ => false,
+    }
+}
+
+fn is_register(request: Write, want: (u16, u8, u16, u16)) -> bool {
+    match request {
+        Write::Register {
+            transaction: t,
+            unit: u,
+            address: a,
+            value: v,
+            ..
+        } => (t, u, a, v) == want,
+        _ => false,
+    }
+}
+
+fn is_coils(request: Write, want: (u16, u8, u16), values: &[bool]) -> bool {
+    match request {
+        Write::Coils {
+            transaction: t,
+            unit: u,
+            start: s,
+            values: v,
+            ..
+        } => (t, u, s) == want && v.as_slice() == values,
+        _ => false,
+    }
+}
+
+fn is_registers(request: Write, want: (u16, u8, u16), values: &[u16]) -> bool {
+    match request {
+        Write::Registers {
+            transaction: t,
+            unit: u,
+            start: s,
+            values: v,
+            ..
+        } => (t, u, s) == want && v.as_slice() == values,
+        _ => false,
+    }
+}
+
+fn is_bad(request: Write) -> bool {
+    match request {
+        Write::Bad => true,
+        _ => false,
+    }
+}
+
+fn is_other(request: Write) -> bool {
+    match request {
+        Write::Other => true,
+        _ => false,
+    }
+}
+
+fn is_more(request: Write) -> bool {
+    match request {
+        Write::More => true,
+        _ => false,
+    }
+}
+
+/// Section 6.5: coil 173 on.
+const COIL: [u8; 12] = [0, 1, 0, 0, 0, 6, 1, 5, 0, 0xac, 0xff, 0];
+
+/// Section 6.11: ten coils from coil 20, CD 01. Coils 27 to 20 are 1100 1101, and 29 to 28 are 01.
+const COILS: [u8; 15] = [0, 1, 0, 0, 0, 9, 1, 15, 0, 0x13, 0, 10, 2, 0xcd, 0x01];
+const TEN: [bool; 10] = [
+    true, false, true, true, false, false, true, true, true, false,
+];
+
+/// Section 6.12: two registers from register 2, 10 and 258.
+const REGISTERS: [u8; 17] = [0, 1, 0, 0, 0, 11, 1, 16, 0, 1, 0, 2, 4, 0, 0x0a, 1, 2];
+
+#[test]
+fn section_6_5_coil() {
+    assert_eq!(set_coil(1, 1, 0xac, true), COIL.to_vec());
+    assert!(is_coil(read_write(&COIL), (1, 1, 0xac, true)));
+    assert_eq!(encode_echo(1, 1, 5, 0xac, coil(true)), COIL.to_vec());
+    assert_eq!(echo(read_echo(1, 1, 5, 0xac, 0xff00, &COIL)), ('d', 0));
+}
+
+/// Section 6.6: register 2 to 3.
+#[test]
+fn section_6_6_register() {
+    let bytes = [0u8, 1, 0, 0, 0, 6, 1, 6, 0, 1, 0, 3];
+    assert_eq!(set_register(1, 1, 1, 3), bytes.to_vec());
+    assert!(is_register(read_write(&bytes), (1, 1, 1, 3)));
+    assert_eq!(echo(read_echo(1, 1, 6, 1, 3, &bytes)), ('d', 0));
+}
+
+#[test]
+fn section_6_11_coils() {
+    assert_eq!(set_coils(1, 1, 0x13, &TEN), COILS.to_vec());
+    assert!(is_coils(read_write(&COILS), (1, 1, 0x13), &TEN));
+    assert_eq!(echo(read_echo(1, 1, 15, 0x13, 10, &[0, 1, 0, 0, 0, 6, 1, 15, 0, 0x13, 0, 10])), ('d', 0));
+}
+
+#[test]
+fn section_6_12_registers() {
+    assert_eq!(set_registers(1, 1, 1, &[10, 258]), REGISTERS.to_vec());
+    assert!(is_registers(read_write(&REGISTERS), (1, 1, 1), &[10, 258]));
+    assert_eq!(echo(read_echo(1, 1, 16, 1, 2, &[0, 1, 0, 0, 0, 6, 1, 16, 0, 1, 0, 2])), ('d', 0));
+}
+
+/// Every number after the address, for every function.
+#[test]
+fn what_a_write_may_hold() {
+    for function in 0..=255u8 {
+        for number in 0..=65535u16 {
+            let want = match function {
+                5 => number == 0 || number == 0xff00,
+                6 => true,
+                15 => number > 0 && number < 1969,
+                16 => number > 0 && number < 124,
+                _ => false,
+            };
+            if may_write(function, number) != want {
+                panic!("function {} with {}", function, number);
+            }
+        }
+    }
+}
+
+/// `COIL` with a number that isn't 0 or 0xFF00.
+#[test]
+fn a_coil_that_is_neither_on_nor_off() {
+    for number in 0..=65535u16 {
+        let mut bytes = COIL;
+        bytes[10] = (number / 256) as u8;
+        bytes[11] = (number % 256) as u8;
+        assert_eq!(is_other(read_write(&bytes)), number != 0 && number != 0xff00);
+    }
+}
+
+#[test]
+fn an_exception_to_a_write() {
+    for code in 0..=255u8 {
+        assert_eq!(echo(read_echo(1, 1, 16, 1, 2, &encode_exception(1, 1, 16, code))), ('e', code));
+        assert_eq!(echo(read_echo(1, 1, 15, 1, 2, &encode_exception(1, 1, 16, code))), ('w', 0));
+    }
+}
+
+/// Each byte of an echo, with each value. Only the right one ends the wait.
+#[test]
+fn an_echo_with_one_byte_changed() {
+    for at in 0..12usize {
+        for value in 0..=255u8 {
+            let mut bytes = COIL;
+            bytes[at] = value;
+            let (kind, _) = echo(read_echo(1, 1, 5, 0xac, 0xff00, &bytes));
+            assert_eq!(kind == 'd', value == COIL[at]);
+        }
+    }
+}
+
+#[test]
+fn an_echo_of_another_write() {
+    let bytes = encode_echo(7, 2, 16, 100, 5);
+    assert_eq!(echo(read_echo(7, 2, 16, 100, 5, &bytes)), ('d', 0));
+    assert_eq!(echo(read_echo(8, 3, 15, 101, 4, &bytes)), ('o', 0));
+    assert_eq!(echo(read_echo(8, 2, 16, 100, 5, &bytes)), ('o', 0));
+    assert_eq!(echo(read_echo(7, 3, 16, 100, 5, &bytes)), ('w', 0));
+    assert_eq!(echo(read_echo(7, 2, 15, 100, 5, &bytes)), ('w', 0));
+    assert_eq!(echo(read_echo(7, 2, 16, 101, 5, &bytes)), ('w', 0));
+    assert_eq!(echo(read_echo(7, 2, 16, 100, 4, &bytes)), ('w', 0));
+}
+
+#[test]
+fn cut_after_each_byte() {
+    for cut in 0..12usize {
+        assert_eq!(echo(read_echo(1, 1, 5, 0xac, 0xff00, &COIL[..cut])), ('m', 0));
+        assert!(is_more(read_write(&COIL[..cut])));
+    }
+    for cut in 0..REGISTERS.len() {
+        assert!(is_more(read_write(&REGISTERS[..cut])));
+    }
+}
+
+/// A header that is refused is refused at once: nobody waits for the rest of what isn't Modbus.
+#[test]
+fn a_bad_header_is_not_waited_for() {
+    let mut bytes = COIL;
+    bytes[2] = 1;
+    for cut in 0..12usize {
+        assert_eq!(is_bad(read_write(&bytes[..cut])), cut >= 7);
+        assert_eq!(echo(read_echo(1, 1, 5, 0xac, 0xff00, &bytes[..cut])), (if cut >= 7 { 'b' } else { 'm' }, 0));
+    }
+}
+
+#[test]
+fn bytes_after_the_frame() {
+    let mut bytes = COIL.to_vec();
+    bytes.extend_from_slice(&REGISTERS);
+    assert_eq!(echo(read_echo(1, 1, 5, 0xac, 0xff00, &bytes)), ('d', 0));
+    assert!(is_coil(read_write(&bytes), (1, 1, 0xac, true)));
+}
+
+/// CVE-2019-14462 and CVE-2019-14463: a server that believed the byte count, or how many, of functions 15 and 16.
+#[test]
+fn a_byte_count_that_lies() {
+    for lie in 0..=255u8 {
+        let (mut coils, mut registers) = (COILS, REGISTERS);
+        coils[12] = lie;
+        registers[12] = lie;
+        assert_eq!(is_other(read_write(&coils)), lie != 2);
+        assert_eq!(is_other(read_write(&registers)), lie != 4);
+    }
+}
+
+#[test]
+fn how_many_that_lies() {
+    for lie in 0..=65535u16 {
+        let (mut coils, mut registers) = (COILS, REGISTERS);
+        coils[10] = (lie / 256) as u8;
+        coils[11] = (lie % 256) as u8;
+        registers[10] = (lie / 256) as u8;
+        registers[11] = (lie % 256) as u8;
+        assert_eq!(is_other(read_write(&coils)), lie < 9 || lie > 16);
+        assert_eq!(is_other(read_write(&registers)), lie != 2);
+    }
+}
+
+#[test]
+fn a_length_that_lies() {
+    let mut bytes = COILS.to_vec();
+    bytes.resize(300, 0);
+    for lie in 0..=65535u16 {
+        bytes[4] = (lie / 256) as u8;
+        bytes[5] = (lie % 256) as u8;
+        let request = read_write(&bytes);
+        if lie < 2 || lie > 254 {
+            assert!(is_bad(request));
+        } else {
+            assert_eq!(is_other(request), lie != 9);
+        }
+    }
+}
+
+/// An echo has 12 bytes, and another length is refused even when as many bytes are there.
+#[test]
+fn an_echo_whose_length_lies() {
+    let mut bytes = COIL.to_vec();
+    bytes.resize(300, 0);
+    for lie in 0..=65535u16 {
+        bytes[4] = (lie / 256) as u8;
+        bytes[5] = (lie % 256) as u8;
+        let want = if lie < 2 || lie > 254 {
+            'b'
+        } else if lie == 6 {
+            'd'
+        } else {
+            'w'
+        };
+        assert_eq!(echo(read_echo(1, 1, 5, 0xac, 0xff00, &bytes)), (want, 0));
+    }
+}
+
+/// So has the request for one coil or one register.
+#[test]
+fn a_request_for_one_whose_length_lies() {
+    let mut bytes = COIL.to_vec();
+    bytes.resize(300, 0);
+    for function in 5..=6u8 {
+        bytes[7] = function;
+        for lie in 2..=254u8 {
+            bytes[5] = lie;
+            assert_eq!(is_other(read_write(&bytes)), lie != 6);
+        }
+    }
+}
+
+/// Six bits of the last byte belong to no coil.
+#[test]
+fn bits_after_the_last_coil() {
+    let mut bytes = COILS;
+    bytes[14] = 0xfd;
+    assert!(is_coils(read_write(&bytes), (1, 1, 0x13), &TEN));
+}
+
+/// A reader of reads refuses writes, and a reader of writes refuses reads.
+#[test]
+fn reads_and_writes_do_not_mix() {
+    for bytes in [
+        COIL.to_vec(),
+        COILS.to_vec(),
+        REGISTERS.to_vec(),
+        set_register(1, 1, 1, 3),
+    ] {
+        match read_request(&bytes) {
+            Frame::Other => (),
+            _ => panic!("a write was read as a read"),
+        }
+    }
+    for function in 1..=4u8 {
+        assert!(is_other(read_write(&busframe::encode_request(1, 1, function, 0, 1))));
+    }
+}
+
+#[test]
+fn every_count() {
+    let (mut coils, mut registers) = (Vec::new(), Vec::new());
+    for count in 1..=1968usize {
+        coils.push(count % 3 == 0 || count % 7 == 0);
+        assert!(is_coils(coils_and_back(5, 6, 7, &coils), (5, 6, 7), &coils));
+    }
+    for count in 1..=123usize {
+        registers.push((count * 40503 % 65536) as u16);
+        assert!(is_registers(registers_and_back(5, 6, 7, &registers), (5, 6, 7), &registers));
+    }
+    assert_eq!(set_coils(1, 1, 0, &coils).len(), 259);
+    assert_eq!(set_registers(1, 1, 0, &registers).len(), 259);
+}
+
+#[test]
+fn every_value_there_and_back() {
+    for value in 0..=65535u16 {
+        assert!(is_register(register_and_back(5, 6, value, value), (5, 6, value, value)));
+        assert!(is_coil(coil_and_back(value, 6, value, value % 2 == 1), (value, 6, value, value % 2 == 1)));
+        assert_eq!(echo(echo_and_back(value, 6, 6, value, value)), ('d', 0));
+    }
+}

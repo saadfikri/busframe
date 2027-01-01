@@ -1,0 +1,55 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌/◌, ◌≤◌
+from Rattle.busframe.specs use AreBits, AreRegisters, IsHeader, Replies, Whole, Word
+from RattleGenerated.Prelude use Bool, Some, cond, ◌⊎◌
+from native.List use get_elem?, length
+from std.List use List
+from std.Path use ◌≡◌
+
+-- The number after the address of a write: a coil is 0xFF00 (65280) or 0, a register is any value, and the others say
+-- how many: 1 to 1968 coils, 1 to 123 registers.
+abbrev pub MayWrite : ℕ → ℕ → Type 0
+MayWrite f v =
+    ((f ≡ 5) × ((v ≡ 0) ⊎ (v ≡ 65280)))
+    ⊎ ((f ≡ 6) ⊎ (((f ≡ 15) × (1 ≤ v) × (v ≤ 1968)) ⊎ ((f ≡ 16) × (1 ≤ v) × (v ≤ 123))))
+
+-- Sections 6.5 and 6.6: function, address, and the value.
+abbrev pub IsOne : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+IsOne bytes t u f a v = Replies bytes t u 12 × (get_elem? bytes 7 ≡ Some f) × Word bytes 8 a × Word bytes 10 v
+
+abbrev pub IsSetCoil : List ℕ → ℕ → ℕ → ℕ → Bool → Type 0
+IsSetCoil bytes t u a on = IsOne bytes t u 5 a (cond on 65280 0)
+
+abbrev pub IsSetRegister : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+IsSetRegister bytes t u a v = IsOne bytes t u 6 a v
+
+-- Sections 6.11 and 6.12: function, first address, how many, how many bytes follow, and the values.
+abbrev pub IsSetCoils : List ℕ → ℕ → ℕ → ℕ → List Bool → Type 0
+IsSetCoils bytes t u s v =
+    Replies bytes t u (13 + (length v + 7) / 8) × (get_elem? bytes 7 ≡ Some 15) × Word bytes 8 s × Word bytes 10 (length v)
+    × (get_elem? bytes 12 ≡ Some ((length v + 7) / 8)) × MayWrite 15 (length v) × AreBits bytes 13 (length v) v
+
+abbrev pub IsSetRegisters : List ℕ → ℕ → ℕ → ℕ → List ℕ → Type 0
+IsSetRegisters bytes t u s v =
+    Replies bytes t u (13 + 2 * length v) × (get_elem? bytes 7 ≡ Some 16) × Word bytes 8 s × Word bytes 10 (length v)
+    × (get_elem? bytes 12 ≡ Some (2 * length v)) × MayWrite 16 (length v) × AreRegisters bytes 13 (length v) v
+
+-- A whole frame that is none of the four.
+abbrev pub NotWrite : List ℕ → Type 0
+NotWrite bytes =
+    Whole bytes
+    × ((t u a : ℕ) (on : Bool) → ¬ IsSetCoil bytes t u a on)
+    × ((t u a v : ℕ) → ¬ IsSetRegister bytes t u a v)
+    × ((t u s : ℕ) (v : List Bool) → ¬ IsSetCoils bytes t u s v)
+    × ((t u s : ℕ) (v : List ℕ) → ¬ IsSetRegisters bytes t u s v)
+
+-- An echo repeats the transaction, the unit, the function, the address and the number after it. It is the device's word:
+-- it holds no value of functions 15 and 16, and these say nothing of what the device did.
+abbrev pub IsEcho : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+IsEcho bytes t u f s v = MayWrite f v × IsOne bytes t u f s v
+
+abbrev pub IsRefusal : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+IsRefusal bytes t u f v c =
+    MayWrite f v × Replies bytes t u 9 × (get_elem? bytes 7 ≡ Some (f + 128)) × (get_elem? bytes 8 ≡ Some c)
+
+abbrev pub NotEcho : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+NotEcho bytes t u f s v = Whole bytes × (¬ IsEcho bytes t u f s v) × ((c : ℕ) → ¬ IsRefusal bytes t u f v c)

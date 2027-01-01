@@ -1,0 +1,204 @@
+use busframe::addresses_exist;
+use busframe::writes::{
+    Echo, coil, may_write, read_echo, set_coil, set_coils, set_register, set_registers,
+};
+use crate::{Client, Error};
+use std::fmt;
+use std::time::Instant;
+
+/// Why a write has no echo. Read which one it is before you write again: the client never does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteError {
+    /// The device did not get the whole request of this call, so this call wrote nothing. It says nothing of the calls before.
+    NotSent(Error),
+    /// The request left, and no echo of it came. **The device may have written, or may still do so.** The connection is
+    /// closed, but what was sent may still be on its way, and a gateway may hold it: a read that shows the old value doesn't
+    /// say that the write won't come.
+    Unknown(Error),
+    /// The exception with this code: see `Error::Exception`. After 4, a part may be written. With 5 the device is still
+    /// working on it. 10 and 11 are for a gateway, and nothing says what the device did.
+    Exception(u8),
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WriteError::NotSent(error) => write!(out, "this write was not sent: {}", error),
+            WriteError::Unknown(error) =>
+                write!(out, "the device may have written, or may still do so: {}", error),
+            WriteError::Exception(code) =>
+                write!(out, "the device answered the write with exception {}", code),
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+/// A connection that can change the device. Read each result: the compiler doesn't warn about one that nobody looks at. An
+/// `Ok` is the device's word that it wrote: for several coils or registers its
+/// echo says how many, and not which values. To know what the device holds, read it.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+#[unconfined]
+pub struct Writer {
+    client: Client,
+}
+
+impl Writer {
+    #[total]
+    pub(crate) fn new(client: Client) -> Writer {
+        Writer { client }
+    }
+
+    /// The same connection, for a read, or to connect again.
+    #[total]
+    pub fn client(&mut self) -> &mut Client {
+        &mut self.client
+    }
+
+    /// Gives the promise back: the connection can only read again.
+    #[total]
+    pub fn into_client(self) -> Client {
+        let Writer { client } = self;
+        client
+    }
+
+    /// Function 5. Addresses count from 0.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn write_coil(&mut self, unit: u8, address: u16, on: bool) -> Result<(), WriteError> {
+        let (begun, transaction) = self.begin()?;
+        self.put(
+            unit,
+            5,
+            address,
+            coil(on),
+            transaction,
+            &set_coil(transaction, unit, address, on),
+            begun,
+        )
+    }
+
+    /// Function 6.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn write_register(&mut self, unit: u8, address: u16, value: u16) -> Result<(), WriteError> {
+        let (begun, transaction) = self.begin()?;
+        self.put(
+            unit,
+            6,
+            address,
+            value,
+            transaction,
+            &set_register(transaction, unit, address, value),
+            begun,
+        )
+    }
+
+    /// Function 15, for 1 to 1968 coils.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn write_coils(&mut self, unit: u8, start: u16, values: &[bool]) -> Result<(), WriteError> {
+        if values.len() < 1 || values.len() > 1968 || !addresses_exist(start, values.len() as u16) {
+            return Err(WriteError::NotSent(Error::NoSuchRequest));
+        }
+        let (begun, transaction) = self.begin()?;
+        self.put(
+            unit,
+            15,
+            start,
+            values.len() as u16,
+            transaction,
+            &set_coils(transaction, unit, start, values),
+            begun,
+        )
+    }
+
+    /// Function 16, for 1 to 123 registers.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn write_registers(
+        &mut self,
+        unit: u8,
+        start: u16,
+        values: &[u16],
+    ) -> Result<(), WriteError> {
+        if values.len() < 1 || values.len() > 123 || !addresses_exist(start, values.len() as u16) {
+            return Err(WriteError::NotSent(Error::NoSuchRequest));
+        }
+        let (begun, transaction) = self.begin()?;
+        self.put(
+            unit,
+            16,
+            start,
+            values.len() as u16,
+            transaction,
+            &set_registers(transaction, unit, start, values),
+            begun,
+        )
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn begin(&mut self) -> Result<(Instant, u16), WriteError> {
+        match self.client.begin() {
+            Ok(begun) => Ok((begun, self.client.transaction())),
+            Err(error) => Err(WriteError::NotSent(error)),
+        }
+    }
+
+    /// Sends the request once, and waits for its echo.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn put(
+        &mut self,
+        unit: u8,
+        function: u8,
+        start: u16,
+        number: u16,
+        transaction: u16,
+        request: &[u8],
+        begun: Instant,
+    ) -> Result<(), WriteError> {
+        if !may_write(function, number) {
+            return Err(WriteError::NotSent(Error::NoSuchRequest));
+        }
+        if let Err(error) = self.client.send(request, begun) {
+            return Err(WriteError::NotSent(error));
+        }
+        loop {
+            match read_echo(
+                transaction,
+                unit,
+                function,
+                start,
+                number,
+                &self.client.rest,
+            ) {
+                Echo::More => {
+                    if let Err(error) = self.client.receive(begun) {
+                        return Err(WriteError::Unknown(error));
+                    }
+                }
+                Echo::Other => self.client.skip(),
+                Echo::Bad => return Err(WriteError::Unknown(self.client.fail(Error::NotModbus))),
+                Echo::Exception { code, .. } => {
+                    self.client.skip();
+                    return Err(WriteError::Exception(code));
+                }
+                Echo::Done { .. } => {
+                    self.client.skip();
+                    return Ok(());
+                }
+                _ => return Err(WriteError::Unknown(self.client.fail(Error::WrongAnswer))),
+            }
+        }
+    }
+}
