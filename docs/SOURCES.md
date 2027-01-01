@@ -7,4 +7,5 @@
   Implementation Guide V1.0b", both free to read on modbus.org. Some tests use the bytes of their examples.
 - [pymodbus](https://github.com/pymodbus-dev/pymodbus) 3.17.0 (BSD) and [libmodbus](https://github.com/stephane/libmodbus) 3.2.0
   (LGPL-2.1) are used to compare, as programs of their own. Nobody needs them to use this.
-- The compiler is Rattle 0.1.0-preview.4. `checks/replay.py` has its SHA-256.
+- The language is [Anthropic's Rattle](https://github.com/anthropics/rattle). The compiler is the Rattle Foundation's
+  [0.1.0-preview.4](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4). `checks/replay.py` has its SHA-256.

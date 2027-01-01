@@ -149,6 +149,18 @@ checks its SHA-256, proves, runs the tests, and plants each bug. [checks/README.
 [The API](docs/API.md), [running it in a plant](docs/OPERATION.md), [what could go wrong, and who could do it](docs/THREATS.md),
 [security reports](SECURITY.md), [changes](CHANGELOG.md), [how to help](CONTRIBUTING.md).
 
+## Built with
+
+- **The language** is [Rattle](https://github.com/anthropics/rattle), which Anthropic created and released under Apache 2.0.
+- **The compiler, `cargo-rattle` and the standard library** are those of the
+  [Rattle Foundation](https://github.com/rattle-foundation/rattle), release
+  [0.1.0-preview.4](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4), commit `9e5782279`. It is a modified
+  version of Anthropic's Rattle and of [Open Rattle](https://github.com/openrattleorg/rattle). With Anthropic's own version we
+  have tried nothing.
+- **The code here** was written for this project. [Where things come from](docs/SOURCES.md) says more.
+
+This project is not affiliated with or endorsed by Anthropic, the Rattle Foundation or Open Rattle.
+
 Copyright 2026 Saad Fikri. License: [Apache-2.0](LICENSE).
 
 Modbus is a trademark of its owner. This project is not connected with the Modbus Organization.
